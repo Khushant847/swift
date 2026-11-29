@@ -19,14 +19,13 @@ import {
   Users,
   ScrollText,
   Settings,
-  Bell,
   ShieldCheck,
 } from 'lucide-react';
+import { NotificationsMenu } from './NotificationsMenu';
 import { useAuth } from '../lib/auth';
 import { cn, initials } from '../lib/utils';
 import { useQuery } from '@tanstack/react-query';
 import { api, mediaSrc } from '../lib/api';
-import type { DashboardData } from '../lib/types';
 
 interface NavItem {
   to: string;
@@ -154,12 +153,6 @@ export function Layout({ children }: { children: ReactNode }) {
   const { admin, logout, sessionNotice, clearNotice } = useAuth();
   const navigate = useNavigate();
 
-  const { data } = useQuery({
-    queryKey: ['dashboard'],
-    queryFn: () => api.get<DashboardData>('/admin/dashboard'),
-    refetchInterval: 60_000,
-  });
-
   async function handleLogout() {
     await logout();
     navigate('/login');
@@ -211,16 +204,7 @@ export function Layout({ children }: { children: ReactNode }) {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <div className="relative">
-              <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-500">
-                <Bell className="h-4 w-4" />
-              </span>
-              {data?.stats.newEnquiries ? (
-                <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white">
-                  {data.stats.newEnquiries}
-                </span>
-              ) : null}
-            </div>
+            <NotificationsMenu />
             <button type="button" className="btn-ghost" onClick={handleLogout}>
               <LogOut className="h-4 w-4" /> <span className="hidden sm:inline">Logout</span>
             </button>

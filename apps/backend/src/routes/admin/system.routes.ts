@@ -16,6 +16,76 @@ import { env } from '../../config/env';
 
 export const systemRouter = Router();
 
+// ─── Admin notifications ─────────────────────────────────────
+/** Plain-text preview for a notification row (never HTML, never multi-line). */
+function noteSnippet(value: string | null | undefined, max = 96): string {
+  if (!value) return '';
+  const clean = value.replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+function actionLabel(action: string): string {
+  const labels: Record<string, string> = {
+    create: 'Created',
+    update: 'Updated',
+    delete: 'Deleted',
+    login: 'Signed in',
+    logout: 'Signed out',
+    upload: 'Uploaded',
+    export: 'Exported',
+    config: 'Changed settings for',
+  };
+  return labels[action] ?? `${action[0]?.toUpperCase() ?? ''}${action.slice(1)}d`;
+}
+
+systemRouter.get(
+  '/notifications',
+  asyncHandler(async (_req, res) => {
+    // Both lists are bounded so the dropdown stays fast even on a busy site.
+    const weekAgo = new Date();
+    weekAgo.setDate(weekAgo.getDate() - 7);
+    const [enquiries, activity] = await Promise.all([
+      prisma.enquiry.findMany({
+        where: { status: 'new' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 8,
+        select: { id: true, name: true, companyName: true, subject: true, message: true, createdAt: true },
+      }),
+      prisma.auditLog.findMany({
+        where: { entity: { not: 'auth' }, createdAt: { gte: weekAgo } },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 3,
+        select: { id: true, adminEmail: true, action: true, entity: true, createdAt: true },
+      }),
+    ]);
+
+    const items = [
+      ...enquiries.map((e) => ({
+        id: `enquiry:${e.id}`,
+        kind: 'enquiry',
+        title: `New enquiry from ${e.name}`,
+        body: noteSnippet(e.subject || e.companyName || e.message),
+        href: '/enquiries?status=new',
+        createdAt: e.createdAt.toISOString(),
+        unread: true,
+      })),
+      ...activity.map((a) => ({
+        id: `activity:${a.id}`,
+        kind: 'activity',
+        title: `${actionLabel(a.action)} ${a.entity}`,
+        body: a.adminEmail,
+        href: '/audit',
+        createdAt: a.createdAt.toISOString(),
+        unread: false,
+      })),
+    ]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 12);
+
+    return ok(res, { items, unreadCount: enquiries.length, total: items.length });
+  }),
+);
+
 // ─── Dashboard analytics ─────────────────────────────────────
 systemRouter.get(
   '/dashboard',

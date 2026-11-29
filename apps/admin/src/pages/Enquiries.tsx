@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, Inbox, Mail, Phone, Search, Trash2 } from 'lucide-react';
 import { api, ApiError, downloadFile, qs } from '../lib/api';
@@ -12,7 +13,9 @@ import { formatDate, STATUS_STYLES, cn } from '../lib/utils';
 export function EnquiriesPage() {
   const qc = useQueryClient();
   const { success, error } = useToast();
-  const [status, setStatus] = useState('all');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedStatus = searchParams.get('status');
+  const [status, setStatus] = useState(['new', 'contacted', 'closed'].includes(requestedStatus ?? '') ? (requestedStatus as string) : 'all');
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [page, setPage] = useState(1);
@@ -31,7 +34,16 @@ export function EnquiriesPage() {
     queryFn: () => api.get<Paginated<Enquiry>>(`/admin/enquiries${qs({ status, search: debouncedSearch, page, limit: 20 })}`),
     placeholderData: keepPreviousData,
   });
-  const invalidate = () => qc.invalidateQueries({ queryKey: ['enquiries'] });
+  const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ['enquiries'] });
+    void qc.invalidateQueries({ queryKey: ['notifications'] });
+  };
+
+  function selectStatus(next: string) {
+    setStatus(next);
+    setPage(1);
+    setSearchParams(next === 'all' ? {} : { status: next }, { replace: true });
+  }
 
   // If the current page emptied (e.g. bulk-deleted the last rows of page 2),
   // clamp back to the last page that still has data instead of dead-ending.
@@ -87,7 +99,7 @@ export function EnquiriesPage() {
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <div className="inline-flex rounded-lg border border-slate-200 bg-white p-1">
           {['all', 'new', 'contacted', 'closed'].map((s) => (
-            <button key={s} onClick={() => { setStatus(s); setPage(1); }} className={cn('rounded-md px-3.5 py-1.5 text-sm font-medium capitalize transition', status === s ? 'bg-brand-800 text-white' : 'text-slate-600 hover:bg-slate-50')}>
+            <button key={s} onClick={() => selectStatus(s)} className={cn('rounded-md px-3.5 py-1.5 text-sm font-medium capitalize transition', status === s ? 'bg-brand-800 text-white' : 'text-slate-600 hover:bg-slate-50')}>
               {s}
             </button>
           ))}

@@ -131,6 +131,22 @@ export interface AuditEntry {
   createdAt: string;
 }
 
+export interface AdminNotification {
+  id: string;
+  kind: 'enquiry' | 'activity';
+  title: string;
+  body: string;
+  href: string;
+  createdAt: string;
+  unread: boolean;
+}
+
+export interface NotificationsData {
+  items: AdminNotification[];
+  unreadCount: number;
+  total: number;
+}
+
 export interface DashboardData {
   stats: {
     totalEnquiries: number;

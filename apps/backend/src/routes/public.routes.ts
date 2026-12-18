@@ -76,12 +76,12 @@ publicRouter.get(
     const q = normalizeSearch(search);
     const cat = typeof category === 'string' ? category.trim() : '';
     const dbUrl = process.env.DATABASE_URL || '';
-    const isSqlite = dbUrl.startsWith('file:') || (!process.env.VERCEL && !/^(postgres(ql)?|prisma(\+postgres)?|mysql):/i.test(dbUrl));
+    const isLocalSqlite = dbUrl.startsWith('file:');
     const where = {
       isActive: true,
       ...(cat && cat !== 'all' ? { category: cat } : {}),
       ...(featured === 'true' ? { isFeatured: true } : {}),
-      ...(q && !isSqlite
+      ...(q && !isLocalSqlite
         ? {
             OR: [
               { title: ciContains(q) },
@@ -92,8 +92,8 @@ publicRouter.get(
           }
         : {}),
     };
-    if (q && isSqlite) {
-      // SQLite contains is case-sensitive in practice; dataset is small, filter in JS.
+    if (q && isLocalSqlite) {
+      // Local SQLite dev does not support mode:'insensitive'; dataset is small.
       const all = await prisma.product.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
       const ql = q.toLowerCase();
       const filtered = all.filter((p) =>

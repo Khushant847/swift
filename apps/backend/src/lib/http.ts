@@ -75,10 +75,11 @@ export function normalizeSearch(value: unknown): string {
 
 /**
  * Case-insensitive "contains" filter for Prisma string fields.
- * Postgres (prod) needs `mode: 'insensitive'`. Local SQLite dev is handled by
- * route-level JS fallback where needed.
+ * Postgres needs `mode: 'insensitive'`; local SQLite (file: URL) rejects `mode`.
  */
-export function ciContains(value: string): { contains: string; mode: 'insensitive' } {
+export function ciContains(value: string): { contains: string; mode?: 'insensitive' } {
+  const dbUrl = process.env.DATABASE_URL || '';
+  if (dbUrl.startsWith('file:')) return { contains: value };
   return { contains: value, mode: 'insensitive' };
 }
 

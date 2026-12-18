@@ -75,15 +75,12 @@ export function normalizeSearch(value: unknown): string {
 
 /**
  * Case-insensitive "contains" filter for Prisma string fields.
- * Postgres supports/needs `mode: 'insensitive'`. SQLite (local dev) does not
- * accept `mode`. On Vercel we always use the Postgres client (see
- * scripts/prisma-generate.mjs), so always enable mode there.
+ * Postgres/MySQL support `mode: 'insensitive'`. SQLite (local dev) rejects it.
  */
 export function ciContains(value: string): { contains: string; mode?: 'insensitive' } {
-  if (process.env.VERCEL) return { contains: value, mode: 'insensitive' };
   const dbUrl = process.env.DATABASE_URL || '';
-  // Local dev defaults to SQLite (file:./dev.db) when DATABASE_URL is unset.
-  if (dbUrl.startsWith('file:') || dbUrl === '') return { contains: value };
+  const isSqlite = dbUrl.startsWith('file:') || (!process.env.VERCEL && !/^(postgres(ql)?|prisma(\+postgres)?|mysql):/i.test(dbUrl));
+  if (isSqlite) return { contains: value };
   return { contains: value, mode: 'insensitive' };
 }
 

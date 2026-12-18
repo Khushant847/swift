@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { prisma } from '../lib/prisma';
-import { asyncHandler, ok, sanitizeText, slugify, ApiError } from '../lib/http';
+import { asyncHandler, ok, sanitizeText, slugify, ApiError, normalizeSearch, ciContains } from '../lib/http';
 import { validate } from '../middleware/validate';
 import { enquirySchema } from '../schemas';
 import { enquiryLimiter } from '../middleware/rateLimit';
@@ -73,16 +73,19 @@ publicRouter.get(
     const take = Math.min(Math.max(Number(limit) || 50, 1), 100);
     const pageNum = Math.max(Number(page) || 1, 1);
     const skip = (pageNum - 1) * take;
+    const q = normalizeSearch(search);
+    const cat = typeof category === 'string' ? category.trim() : '';
     const where = {
       isActive: true,
-      ...(category && category !== 'all' ? { category } : {}),
+      ...(cat && cat !== 'all' ? { category: cat } : {}),
       ...(featured === 'true' ? { isFeatured: true } : {}),
-      ...(search
+      ...(q
         ? {
             OR: [
-              { title: { contains: search } },
-              { description: { contains: search } },
-              { shortDesc: { contains: search } },
+              { title: ciContains(q) },
+              { description: ciContains(q) },
+              { shortDesc: ciContains(q) },
+              { category: ciContains(q) },
             ],
           }
         : {}),

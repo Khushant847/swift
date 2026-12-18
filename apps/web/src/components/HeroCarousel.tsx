@@ -101,7 +101,7 @@ export function HeroCarousel({ banners, certifications }: { banners: Banner[]; c
 
   return (
     <section
-      className="relative isolate h-[68vh] min-h-[420px] w-full overflow-hidden bg-brand-950 sm:h-[75vh] lg:h-[86vh]"
+      className="hero-screen relative isolate min-h-[420px] w-full overflow-hidden bg-brand-950"
       aria-roledescription="carousel"
       aria-label="Featured highlights"
     >

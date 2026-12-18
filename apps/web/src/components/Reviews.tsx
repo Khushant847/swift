@@ -51,7 +51,7 @@ export function Reviews({ reviews }: { reviews: ReviewsResponse }) {
             <Quote className="absolute right-6 top-6 h-16 w-16 text-brand-50" />
             <div className="relative" aria-live="off">
               <Stars rating={items[index].rating} className="mb-4" />
-              <blockquote className="font-display text-lg font-medium leading-relaxed text-slate-800 sm:text-xl">
+              <blockquote className="hanging-quote font-display text-lg font-medium leading-relaxed text-slate-800 sm:text-xl">
                 “{items[index].text}”
               </blockquote>
               <footer className="mt-6 flex items-center gap-3">

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { Request } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma';
-import { asyncHandler, ok, sanitizeHtml, sanitizeText, slugify } from '../../lib/http';
+import { asyncHandler, ok, sanitizeHtml, sanitizeText, slugify, normalizeSearch, ciContains } from '../../lib/http';
 import { crudRouter } from './crudFactory';
 import {
   bannerSchema,
@@ -27,11 +27,13 @@ catalogRouter.use(
     orderBy: [{ isFeatured: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
     listWhere: (req) => {
       const { search, category, status } = req.query as Record<string, string>;
+      const s = normalizeSearch(search);
+      const cat = typeof category === 'string' ? category.trim() : '';
       return {
-        ...(category && category !== 'all' ? { category } : {}),
+        ...(cat && cat !== 'all' ? { category: cat } : {}),
         ...(status === 'active' ? { isActive: true } : status === 'inactive' ? { isActive: false } : {}),
-        ...(search
-          ? { OR: [{ title: { contains: search } }, { category: { contains: search } }] }
+        ...(s
+          ? { OR: [{ title: ciContains(s) }, { category: ciContains(s) }, { shortDesc: ciContains(s) }, { description: ciContains(s) }] }
           : {}),
       };
     },

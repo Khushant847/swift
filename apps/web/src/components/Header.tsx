@@ -26,7 +26,7 @@ function Certifications({ raw }: { raw?: string }) {
       {certs.map((c: string) => (
         <span
           key={c}
-          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-600"
+          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-slate-600"
           title={c}
         >
           <ShieldCheck className="h-3 w-3 text-brand-700" />

@@ -68,6 +68,20 @@ export function slugify(input: string): string {
     .replace(/-+$/g, '');
 }
 
+/** Normalize free-text search input (trim + collapse internal whitespace). */
+export function normalizeSearch(value: unknown): string {
+  return typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
+}
+
+/**
+ * Case-insensitive "contains" filter for Prisma string fields.
+ * Postgres needs `mode: 'insensitive'`; SQLite is case-insensitive for ASCII by
+ * default but its generated Prisma types do not include `mode`, so we cast.
+ */
+export function ciContains(value: string): { contains: string; mode: 'insensitive' } {
+  return { contains: value, mode: 'insensitive' } as { contains: string; mode: 'insensitive' };
+}
+
 /** Wrap a value in { data } envelope. */
 export function ok<T>(res: Response, data: T, status = 200) {
   return res.status(status).json({ success: true, data });

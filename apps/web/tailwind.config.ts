@@ -34,8 +34,8 @@ const config: Config = {
         display: ['var(--font-display)', 'var(--font-inter)', 'sans-serif'],
       },
       boxShadow: {
-        soft: '0 10px 40px -12px rgba(11, 61, 145, 0.25)',
-        card: '0 4px 24px -8px rgba(15, 23, 42, 0.15)',
+        soft: '0 10px 40px -12px rgba(11, 61, 145, 0.22)',
+        card: '0 4px 24px -8px rgba(11, 61, 145, 0.12)',
       },
       keyframes: {
         'fade-up': {

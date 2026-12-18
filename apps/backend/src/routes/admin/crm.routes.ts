@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
-import { asyncHandler, ok, ApiError, sanitizeText } from '../../lib/http';
+import { asyncHandler, ok, ApiError, sanitizeText, normalizeSearch, ciContains } from '../../lib/http';
 import { validate } from '../../middleware/validate';
 import { bulkEnquirySchema, enquiryUpdateSchema } from '../../schemas';
 import { audit } from '../../lib/audit';
@@ -24,6 +24,7 @@ function parseEnquiryStatus(value: unknown): EnquiryStatusValue | undefined {
 function whereFromQuery(q: Record<string, string>): Prisma.EnquiryWhereInput {
   const { search, status, from, to } = q;
   const statusFilter = parseEnquiryStatus(status);
+  const s = normalizeSearch(search);
   return {
     ...(statusFilter ? { status: statusFilter } : {}),
     ...(from || to
@@ -34,14 +35,15 @@ function whereFromQuery(q: Record<string, string>): Prisma.EnquiryWhereInput {
           },
         }
       : {}),
-    ...(search
+    ...(s
       ? {
           OR: [
-            { name: { contains: search } },
-            { email: { contains: search } },
-            { phone: { contains: search } },
-            { companyName: { contains: search } },
-            { message: { contains: search } },
+            { name: ciContains(s) },
+            { email: ciContains(s) },
+            { phone: ciContains(s) },
+            { companyName: ciContains(s) },
+            { subject: ciContains(s) },
+            { message: ciContains(s) },
           ],
         }
       : {}),

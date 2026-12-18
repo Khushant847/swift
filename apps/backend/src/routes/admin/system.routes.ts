@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import bcrypt from 'bcryptjs';
 import { prisma } from '../../lib/prisma';
-import { asyncHandler, ok, ApiError, sanitizeText } from '../../lib/http';
+import { asyncHandler, ok, ApiError, sanitizeText, normalizeSearch, ciContains } from '../../lib/http';
 import { validate } from '../../middleware/validate';
 import { adminUserSchema, mediaUpdateSchema } from '../../schemas';
 import { requireRole } from '../../middleware/auth';
@@ -170,15 +170,16 @@ systemRouter.get(
     const take = Math.min(Math.max(Number(q.limit) || 30, 1), 200);
     const page = Math.max(Number(q.page) || 1, 1);
     const skip = (page - 1) * take;
+    const s = normalizeSearch(q.search);
     const where = {
       ...(q.entity && q.entity !== 'all' ? { entity: q.entity } : {}),
       ...(q.action && q.action !== 'all' ? { action: q.action } : {}),
-      ...(q.search
+      ...(s
         ? {
             OR: [
-              { adminEmail: { contains: q.search } },
-              { entity: { contains: q.search } },
-              { details: { contains: q.search } },
+              { adminEmail: ciContains(s) },
+              { entity: ciContains(s) },
+              { details: ciContains(s) },
             ],
           }
         : {}),
@@ -282,10 +283,11 @@ systemRouter.get(
   '/media',
   asyncHandler(async (req, res) => {
     const q = req.query as Record<string, string>;
+    const s = normalizeSearch(q.search);
     const items = await prisma.media.findMany({
       where: {
         ...(q.folder && q.folder !== 'all' ? { folder: q.folder } : {}),
-        ...(q.search ? { OR: [{ originalName: { contains: q.search } }, { tags: { contains: q.search } }] } : {}),
+        ...(s ? { OR: [{ originalName: ciContains(s) }, { tags: ciContains(s) }] } : {}),
       },
       orderBy: [{ uploadedAt: 'desc' }, { id: 'desc' }],
     });

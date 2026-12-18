@@ -15,9 +15,15 @@
   }
   body {
     @apply bg-slate-50 text-slate-800 antialiased;
+    overflow-x: clip;
   }
   ::selection {
     @apply bg-brand-800 text-white;
+  }
+  /* Keep keyboard focus visible for all interactive controls. */
+  :where(a, button, input, select, textarea, [role='button'], [tabindex]):focus-visible {
+    outline: 2px solid #2f63f6;
+    outline-offset: 2px;
   }
   /* Scrollbar polish */
   ::-webkit-scrollbar {
@@ -37,7 +43,7 @@
     @apply mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8;
   }
   .btn {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold transition-all duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2 disabled:opacity-60;
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold transition-all duration-200 ease-out focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2 disabled:opacity-60;
   }
   .btn-primary {
     @apply btn bg-brand-800 text-white hover:bg-brand-700 hover:shadow-soft active:scale-[.98];
@@ -79,6 +85,31 @@
     transform: translate3d(0, 0, 0);
     will-change: transform;
     backface-visibility: hidden;
+  }
+  .hero-screen {
+    height: 68vh;
+    height: 68svh;
+  }
+  @media (min-width: 640px) {
+    .hero-screen {
+      height: 75vh;
+      height: 75svh;
+    }
+  }
+  @media (min-width: 1024px) {
+    .hero-screen {
+      height: 86vh;
+      height: 86svh;
+    }
+  }
+  .hanging-quote {
+    text-indent: -0.45em;
+  }
+  @supports (hanging-punctuation: first) {
+    .hanging-quote {
+      text-indent: 0;
+      hanging-punctuation: first;
+    }
   }
 }
 

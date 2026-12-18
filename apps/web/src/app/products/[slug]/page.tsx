@@ -86,10 +86,10 @@ export default async function ProductDetailPage({ params }: { params: Promise<{ 
                   <h3 className="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-500">
                     Key Specifications
                   </h3>
-                  <dl className="grid grid-cols-2 gap-3">
+                  <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     {specs.map((s) => (
                       <div key={s.label} className="rounded-xl border border-slate-100 bg-slate-50 p-3">
-                        <dt className="flex items-center gap-1.5 text-xs text-slate-400">
+                        <dt className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
                           <Check className="h-3.5 w-3.5 text-brand-700" /> {s.label}
                         </dt>
                         <dd className="mt-0.5 text-sm font-semibold text-slate-800">{s.value}</dd>

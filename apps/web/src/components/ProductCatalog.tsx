@@ -12,14 +12,13 @@ export function ProductCatalog({ products, total }: { products: Product[]; total
   const [category, setCategory] = useState('All');
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim().toLowerCase().replace(/\s+/g, ' ');
     return products.filter((p) => {
       const matchesCat = category === 'All' || p.category === category;
-      const matchesQuery =
-        !q ||
-        p.title.toLowerCase().includes(q) ||
-        (p.shortDesc || '').toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q);
+      const haystack = [p.title, p.shortDesc || '', p.category, p.description || '']
+        .join(' ')
+        .toLowerCase();
+      const matchesQuery = !q || haystack.includes(q);
       return matchesCat && matchesQuery;
     });
   }, [products, query, category]);
@@ -42,9 +41,12 @@ export function ProductCatalog({ products, total }: { products: Product[]; total
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search…"
-              className="input pl-9"
+              placeholder="Search products…"
+              className="input pl-9 pr-9"
               aria-label="Search products"
+              type="search"
+              autoComplete="off"
+              spellCheck={false}
             />
             {query ? (
               <button

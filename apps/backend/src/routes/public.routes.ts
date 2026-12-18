@@ -75,11 +75,13 @@ publicRouter.get(
     const skip = (pageNum - 1) * take;
     const q = normalizeSearch(search);
     const cat = typeof category === 'string' ? category.trim() : '';
+    const dbUrl = process.env.DATABASE_URL || '';
+    const isSqlite = dbUrl.startsWith('file:') || (!process.env.VERCEL && !/^(postgres(ql)?|prisma(\+postgres)?|mysql):/i.test(dbUrl));
     const where = {
       isActive: true,
       ...(cat && cat !== 'all' ? { category: cat } : {}),
       ...(featured === 'true' ? { isFeatured: true } : {}),
-      ...(q
+      ...(q && !isSqlite
         ? {
             OR: [
               { title: ciContains(q) },
@@ -90,6 +92,16 @@ publicRouter.get(
           }
         : {}),
     };
+    if (q && isSqlite) {
+      // SQLite contains is case-sensitive in practice; dataset is small, filter in JS.
+      const all = await prisma.product.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+      const ql = q.toLowerCase();
+      const filtered = all.filter((p) =>
+        [p.title, p.shortDesc || '', p.description || '', p.category].join(' ').toLowerCase().includes(ql),
+      );
+      const items = filtered.slice(skip, skip + take);
+      return ok(res, { items, total: filtered.length, page: pageNum, pageSize: take });
+    }
     const [items, total] = await Promise.all([
       prisma.product.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take, skip }),
       prisma.product.count({ where }),

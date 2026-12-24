@@ -1,9 +1,17 @@
 import { prisma } from './prisma';
 
 let ensured: Promise<void> | null = null;
+let ensureStatus: { ok: boolean; message: string; at: string } | null = null;
+
+export function getProductImagesEnsureStatus() {
+  return ensureStatus;
+}
 
 export function ensureProductImagesTable(): Promise<void> {
-  if (!ensured) ensured = doEnsure().catch((err) => {
+  if (!ensured) ensured = doEnsure().then(() => {
+    ensureStatus = { ok: true, message: 'ok', at: new Date().toISOString() };
+  }).catch((err) => {
+    ensureStatus = { ok: false, message: 'failed', at: new Date().toISOString() };
     // Allow retry on next cold start/request if it failed.
     ensured = null;
     throw err;

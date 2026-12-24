@@ -11,7 +11,7 @@ import { storage, uploadRoot, type OpenRange } from './lib/storage';
 import { apiRouter } from './routes';
 import { prisma } from './lib/prisma';
 import { logger } from './lib/logger';
-import { ensureProductImagesTable } from './lib/ensureProductImages';
+import { ensureProductImagesTable, getProductImagesEnsureStatus } from './lib/ensureProductImages';
 
 /**
  * Serves uploaded media on /uploads/*.

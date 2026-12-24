@@ -11,6 +11,7 @@ import { storage, uploadRoot, type OpenRange } from './lib/storage';
 import { apiRouter } from './routes';
 import { prisma } from './lib/prisma';
 import { logger } from './lib/logger';
+import { ensureProductImagesTable } from './lib/ensureProductImages';
 
 /**
  * Serves uploaded media on /uploads/*.
@@ -154,6 +155,17 @@ export function createApp() {
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true, limit: '1mb' }));
   app.use(cookieParser());
+
+  // Ensure additive ProductImage table exists (idempotent). Helps when prod migration
+  // could not be applied via pooled connection during build.
+  app.use('/api', async (_req, _res, next) => {
+    try {
+      await ensureProductImagesTable();
+    } catch (err) {
+      logger.error('ensureProductImagesTable failed', err);
+    }
+    next();
+  });
 
   if (!isProd) app.use(morgan('dev'));
 

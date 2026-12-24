@@ -55,7 +55,7 @@ export function LoginPage() {
       await verifyMfa(challenge.id, code);
       navigate('/');
     } catch (err) {
-      error(err instanceof ApiError ? err.message : 'Verification failed');
+      error(err instanceof ApiError ? err.message : 'Verification failed: network error or unexpected response — please retry');
     } finally {
       setLoading(false);
     }

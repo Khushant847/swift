@@ -40,7 +40,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     (message: string, type: ToastType = 'info') => {
       const id = Date.now() + Math.random();
       setToasts((t) => [...t, { id, type, message }]);
-      setTimeout(() => remove(id), 4200);
+      setTimeout(() => remove(id), type === 'error' ? 7000 : 4200);
     },
     [remove],
   );

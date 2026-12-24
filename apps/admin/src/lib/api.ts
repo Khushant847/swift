@@ -1,10 +1,31 @@
 const BASE = `${import.meta.env.VITE_API_URL || ''}/api/v1`;
 
+/** Human-readable reason extracted from API `details` (Zod field errors, etc.). */
+function formatErrorDetails(details?: unknown): string {
+  if (details == null || details === '') return '';
+  if (typeof details === 'string') return details;
+  if (Array.isArray(details)) return details.map((d) => (typeof d === 'string' ? d : JSON.stringify(d))).filter(Boolean).join(', ');
+  if (typeof details === 'object') {
+    const parts: string[] = [];
+    for (const [field, value] of Object.entries(details as Record<string, unknown>)) {
+      if (Array.isArray(value)) {
+        const msgs = value.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).filter(Boolean);
+        if (msgs.length) parts.push(`${field}: ${msgs.join(', ')}`);
+      } else if (typeof value === 'string' && value) {
+        parts.push(`${field}: ${value}`);
+      }
+    }
+    return parts.join('; ');
+  }
+  return '';
+}
+
 export class ApiError extends Error {
   status: number;
   details?: unknown;
   constructor(status: number, message: string, details?: unknown) {
-    super(message);
+    const reason = formatErrorDetails(details);
+    super(reason ? `${message}: ${reason}` : message);
     this.status = status;
     this.details = details;
   }

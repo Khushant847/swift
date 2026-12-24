@@ -45,9 +45,15 @@ export async function verifyCaptcha(req: Request, _res: Response, next: NextFunc
       body: params.toString(),
       signal: AbortSignal.timeout(5000),
     });
-    const json = (await resp.json()) as { success: boolean; score?: number };
+    const json = (await resp.json()) as { success: boolean; score?: number; 'error-codes'?: string[] };
     if (!json.success || (json.score !== undefined && json.score < 0.5)) {
-      return next(ApiError.badRequest('Captcha verification failed'));
+      const reason =
+        json['error-codes']?.length
+          ? json['error-codes'].join(', ')
+          : json.score !== undefined && json.score < 0.5
+            ? `low score (${json.score})`
+            : 'token rejected by captcha provider';
+      return next(ApiError.badRequest('Captcha verification failed', { reason }));
     }
     return next();
   } catch {

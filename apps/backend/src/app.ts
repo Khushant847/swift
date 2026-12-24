@@ -96,6 +96,7 @@ const readinessHandler: RequestHandler = async (_req, res) => {
       uptime: Math.round(process.uptime()),
       ts: new Date().toISOString(),
       productImages: getProductImagesEnsureStatus(),
+      marker: 'product-images-v2',
     });
   } catch (err) {
     logger.error('Readiness check failed — database unreachable', err);

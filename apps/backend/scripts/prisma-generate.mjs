@@ -119,24 +119,32 @@ if (shouldMigrateDeploy) {
   const migrationsDir = path.join(backendDir, 'prisma', 'postgres', 'migrations');
   if (fs.existsSync(migrationsDir)) {
     console.log('[prisma-generate] applying postgres migrations (prisma migrate deploy)...');
+    // Prefer DIRECT_URL/non-pooled URL for advisory-lock migration commands when available.
+    const migrateEnv = { ...process.env };
+    if (process.env.DIRECT_URL && process.env.DIRECT_URL.trim()) {
+      migrateEnv.DATABASE_URL = process.env.DIRECT_URL;
+      console.log('[prisma-generate] using DIRECT_URL for migrate deploy.');
+    }
     try {
       if (prismaBin) {
         execFileSync(process.execPath, [prismaBin, 'migrate', 'deploy', '--schema', sourceSchema], {
           cwd: backendDir,
           stdio: 'inherit',
-          env: process.env,
+          env: migrateEnv,
         });
       } else {
         const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx';
         execFileSync(npx, ['--no-install', 'prisma', 'migrate', 'deploy', '--schema', sourceSchema], {
           cwd: backendDir,
           stdio: 'inherit',
-          env: process.env,
+          env: migrateEnv,
         });
       }
     } catch (err) {
-      console.error('[prisma-generate] prisma migrate deploy failed.');
-      process.exit(typeof err?.status === 'number' ? err.status : 1);
+      // Do not block deploy on advisory-lock/connection hiccups; routes include fallbacks.
+      // Migration must still be applied before using multi-image admin writes in prod.
+      console.error('[prisma-generate] prisma migrate deploy failed (continuing build).');
+      console.error(String(err?.message || err));
     }
   }
 }

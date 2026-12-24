@@ -9,6 +9,8 @@ export function Modal({
   children,
   footer,
   size = 'md',
+  closeOnBackdrop = false,
+  closeOnEscape = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -16,24 +18,31 @@ export function Modal({
   children: ReactNode;
   footer?: ReactNode;
   size?: 'sm' | 'md' | 'lg' | 'xl';
+  closeOnBackdrop?: boolean;
+  closeOnEscape?: boolean;
 }) {
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && closeOnEscape) onClose();
+    };
     window.addEventListener('keydown', onKey);
     document.body.style.overflow = 'hidden';
     return () => {
       window.removeEventListener('keydown', onKey);
       document.body.style.overflow = '';
     };
-  }, [open, onClose]);
+  }, [open, onClose, closeOnEscape]);
 
   if (!open) return null;
 
   const widths = { sm: 'max-w-sm', md: 'max-w-lg', lg: 'max-w-2xl', xl: 'max-w-4xl' };
 
   return (
-    <div className="fixed inset-0 z-[90] flex items-start justify-center overflow-y-auto bg-slate-900/50 p-4 animate-fade-in sm:p-6" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-[90] flex items-start justify-center overflow-y-auto bg-slate-900/50 p-4 animate-fade-in sm:p-6"
+      onClick={closeOnBackdrop ? onClose : undefined}
+    >
       <div
         className={cn('my-6 w-full rounded-2xl bg-white shadow-2xl animate-fade-up', widths[size])}
         onClick={(e) => e.stopPropagation()}

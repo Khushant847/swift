@@ -86,6 +86,13 @@ export const whySchema = z.object({
   isActive: z.boolean().optional(),
 });
 
+const productImageSchema = z.object({
+  url: z.string().min(1),
+  altText: z.string().max(200).optional().nullable(),
+  sortOrder: z.number().int().min(0).optional(),
+  isPrimary: z.boolean().optional(),
+});
+
 export const productSchema = z.object({
   title: z.string().min(2).max(200),
   slug: z.string().max(120).optional(),
@@ -96,6 +103,7 @@ export const productSchema = z.object({
   specs: z.string().optional().nullable(),
   isFeatured: z.boolean().optional(),
   isActive: z.boolean().optional(),
+  images: z.array(productImageSchema).max(20).optional(),
 });
 
 export const upcomingSchema = z.object({

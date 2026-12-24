@@ -10,7 +10,7 @@ export function ProductCard({ product }: { product: Product }) {
     <article className="group card flex h-full flex-col overflow-hidden transition-all duration-300 hover:-translate-y-1 hover:shadow-soft">
       <Link href={productPath(product.slug)} className="relative block aspect-[4/3] overflow-hidden bg-slate-100">
         <SafeImage
-          src={mediaUrl(product.imageUrl)}
+          src={mediaUrl(product.images?.find((i) => i.isPrimary)?.url || product.images?.[0]?.url || product.imageUrl)}
           alt={product.title}
           className="h-full w-full object-cover object-center transition-transform duration-500 group-hover:scale-105"
           fallback={

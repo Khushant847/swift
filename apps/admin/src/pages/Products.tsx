@@ -6,8 +6,7 @@ import type { Product } from '../lib/types';
 import { PageHeader, TableSkeleton, EmptyState, ErrorState } from '../components/ui/Feedback';
 import { Field, Switch } from '../components/ui/Form';
 import { Modal, ConfirmDialog } from '../components/ui/Modal';
-import { ImageUploader } from '../components/ImageUploader';
-import { MEDIA_PRESETS } from '../lib/mediaPresets';
+import { ProductImagesEditor, type ProductImageValue } from '../components/ProductImagesEditor';
 import { RichTextEditor } from '../components/RichTextEditor';
 import { useToast } from '../components/ui/Toast';
 import { formatDateShort, slugify } from '../lib/utils';
@@ -19,12 +18,13 @@ interface ProductForm {
   shortDesc: string;
   description: string;
   imageUrl: string;
+  images: ProductImageValue[];
   specsText: string;
   isFeatured: boolean;
   isActive: boolean;
 }
 
-const EMPTY: ProductForm = { title: '', slug: '', category: '', shortDesc: '', description: '', imageUrl: '', specsText: '', isFeatured: false, isActive: true };
+const EMPTY: ProductForm = { title: '', slug: '', category: '', shortDesc: '', description: '', imageUrl: '', images: [], specsText: '', isFeatured: false, isActive: true };
 
 function specsToText(specs?: string | null): string {
   if (!specs) return '';
@@ -102,7 +102,10 @@ export function ProductsPage() {
   });
 
   function openEdit(p: Product) {
-    setForm({ title: p.title, slug: p.slug || '', category: p.category, shortDesc: p.shortDesc || '', description: p.description, imageUrl: p.imageUrl || '', specsText: specsToText(p.specs), isFeatured: p.isFeatured, isActive: p.isActive });
+    const images = (p.images && p.images.length ? p.images : p.imageUrl ? [{ url: p.imageUrl, isPrimary: true, sortOrder: 0 }] : [])
+      .map((img, idx) => ({ url: img.url, altText: img.altText || '', sortOrder: idx, isPrimary: Boolean(img.isPrimary) }));
+    if (images.length && !images.some((i) => i.isPrimary)) images[0].isPrimary = true;
+    setForm({ title: p.title, slug: p.slug || '', category: p.category, shortDesc: p.shortDesc || '', description: p.description, imageUrl: p.imageUrl || '', images, specsText: specsToText(p.specs), isFeatured: p.isFeatured, isActive: p.isActive });
     setEditing(p);
     setOpen(true);
   }
@@ -152,8 +155,8 @@ export function ProductsPage() {
                     <td className="td">
                       <div className="flex items-center gap-3">
                         <div className="h-10 w-14 shrink-0 overflow-hidden rounded-md bg-slate-100">
-                          {p.imageUrl ? (
-                            <img src={mediaSrc(p.imageUrl)} alt="" className="h-full w-full object-cover" />
+                          {(p.images?.find((i) => i.isPrimary)?.url || p.images?.[0]?.url || p.imageUrl) ? (
+                            <img src={mediaSrc(p.images?.find((i) => i.isPrimary)?.url || p.images?.[0]?.url || p.imageUrl || '')} alt="" className="h-full w-full object-cover" />
                           ) : null}
                         </div>
                         <div className="min-w-0">
@@ -215,7 +218,9 @@ export function ProductsPage() {
           </div>
           <Field label="Short Description" hint="Shown on cards and listings"><input className="input" value={form.shortDesc} onChange={(e) => setForm((f) => ({ ...f, shortDesc: e.target.value }))} /></Field>
           <Field label="Full Description" required><RichTextEditor value={form.description} onChange={(html) => setForm((f) => ({ ...f, description: html }))} /></Field>
-          <Field label="Product Image"><ImageUploader value={form.imageUrl} onChange={(url) => setForm((f) => ({ ...f, imageUrl: url }))} preset={MEDIA_PRESETS.product} /></Field>
+          <Field label="Product Images" hint="Upload multiple images, set a primary image, and remove any image before saving.">
+            <ProductImagesEditor value={form.images} onChange={(images) => setForm((f) => ({ ...f, images, imageUrl: images.find((i) => i.isPrimary)?.url || images[0]?.url || '' }))} />
+          </Field>
           <Field label="Specifications" hint="One per line, format: Label: Value">
             <textarea className="input min-h-[100px] font-mono text-xs" value={form.specsText} onChange={(e) => setForm((f) => ({ ...f, specsText: e.target.value }))} placeholder={'Readability: 0.001 g\nCapacity: 220 g\nWarranty: 2 Years'} />
           </Field>

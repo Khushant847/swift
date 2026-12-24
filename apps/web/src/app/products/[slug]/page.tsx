@@ -9,6 +9,7 @@ import { safeParseSpecs, mediaUrl, productPath } from '@/lib/utils';
 import { JsonLd } from '@/components/JsonLd';
 import { PageHero } from '@/components/PageHero';
 import { SafeImage } from '@/components/SafeImage';
+import { ProductGallery } from '@/components/ProductGallery';
 import { EnquiryForm } from '@/components/EnquiryForm';
 
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
@@ -62,16 +63,10 @@ export default async function ProductDetailPage({ params }: { params: Promise<{ 
           </Link>
 
           <div className="grid gap-10 lg:grid-cols-2">
-            <div className="aspect-square overflow-hidden rounded-3xl bg-slate-100">
-              <SafeImage
-                src={mediaUrl(product.imageUrl)}
-                alt={product.title}
-                className="h-full w-full object-cover object-center"
-                fallback={
-                  <div className="flex h-full items-center justify-center text-slate-300">Swift Instruments</div>
-                }
-              />
-            </div>
+            <ProductGallery
+              images={(product.images?.length ? product.images : product.imageUrl ? [{ url: product.imageUrl, altText: product.title }] : [])}
+              title={product.title}
+            />
 
             <div>
               <span className="eyebrow">{product.category}</span>

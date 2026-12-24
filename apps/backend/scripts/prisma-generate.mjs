@@ -109,9 +109,39 @@ try {
 } catch (err) {
   console.error('[prisma-generate] prisma generate failed.');
   process.exit(typeof err?.status === 'number' ? err.status : 1);
-} finally {
-  if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
 }
+
+// Apply committed migrations for production Postgres builds (idempotent).
+// This keeps Vercel deploys in sync with prisma/postgres/migrations.
+const shouldMigrateDeploy =
+  target === 'postgres' && (process.env.PRISMA_MIGRATE_DEPLOY === '1' || !!process.env.VERCEL);
+if (shouldMigrateDeploy) {
+  const migrationsDir = path.join(backendDir, 'prisma', 'postgres', 'migrations');
+  if (fs.existsSync(migrationsDir)) {
+    console.log('[prisma-generate] applying postgres migrations (prisma migrate deploy)...');
+    try {
+      if (prismaBin) {
+        execFileSync(process.execPath, [prismaBin, 'migrate', 'deploy', '--schema', sourceSchema], {
+          cwd: backendDir,
+          stdio: 'inherit',
+          env: process.env,
+        });
+      } else {
+        const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+        execFileSync(npx, ['--no-install', 'prisma', 'migrate', 'deploy', '--schema', sourceSchema], {
+          cwd: backendDir,
+          stdio: 'inherit',
+          env: process.env,
+        });
+      }
+    } catch (err) {
+      console.error('[prisma-generate] prisma migrate deploy failed.');
+      process.exit(typeof err?.status === 'number' ? err.status : 1);
+    }
+  }
+}
+
+if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
 
 // Prove the client landed where the app imports it, and that it is the right
 // provider — a mismatch here would only surface as a runtime crash on Vercel.

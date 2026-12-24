@@ -90,10 +90,24 @@ publicRouter.get(
           }
         : {}),
     };
-    const [items, total] = await Promise.all([
-      prisma.product.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take, skip }),
-      prisma.product.count({ where }),
-    ]);
+    let items: any[]; let total: number;
+    try {
+      [items, total] = await Promise.all([
+        prisma.product.findMany({
+          where,
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take,
+          skip,
+          include: { images: { orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }], select: { id: true, url: true, altText: true, sortOrder: true, isPrimary: true } } },
+        }),
+        prisma.product.count({ where }),
+      ]);
+    } catch {
+      [items, total] = await Promise.all([
+        prisma.product.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take, skip }),
+        prisma.product.count({ where }),
+      ]);
+    }
     return ok(res, { items, total, page: pageNum, pageSize: take });
   }),
 );
@@ -102,9 +116,16 @@ publicRouter.get(
   '/products/:slug',
   asyncHandler(async (req, res) => {
     const requested = req.params.slug;
-    let product = await prisma.product.findFirst({
-      where: { slug: requested, isActive: true },
-    });
+    const productInclude = { images: { orderBy: [{ sortOrder: 'asc' as const }, { createdAt: 'asc' as const }], select: { id: true, url: true, altText: true, sortOrder: true, isPrimary: true } } };
+    let product: any = null;
+    try {
+      product = await prisma.product.findFirst({
+        where: { slug: requested, isActive: true },
+        include: productInclude,
+      });
+    } catch {
+      product = await prisma.product.findFirst({ where: { slug: requested, isActive: true } });
+    }
 
     // Legacy rows may still contain non-URL-safe slugs (spaces, capitals,
     // trailing whitespace) from before slug normalization was enforced. If the
@@ -119,7 +140,11 @@ publicRouter.get(
         });
         const legacy = candidates.find((p) => slugify(p.slug) === normalized);
         if (legacy) {
-          product = await prisma.product.findFirst({ where: { id: legacy.id, isActive: true } });
+          try {
+            product = await prisma.product.findFirst({ where: { id: legacy.id, isActive: true }, include: productInclude });
+          } catch {
+            product = await prisma.product.findFirst({ where: { id: legacy.id, isActive: true } });
+          }
         }
       }
     }

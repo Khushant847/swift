@@ -27,6 +27,14 @@ export interface WhyItem {
   displayOrder: number;
 }
 
+export interface ProductImage {
+  id?: string;
+  url: string;
+  altText?: string | null;
+  sortOrder?: number;
+  isPrimary?: boolean;
+}
+
 export interface Product {
   id: string;
   title: string;
@@ -35,6 +43,7 @@ export interface Product {
   shortDesc?: string | null;
   description: string;
   imageUrl?: string | null;
+  images?: ProductImage[];
   specs?: string | null;
   isFeatured: boolean;
   isActive: boolean;

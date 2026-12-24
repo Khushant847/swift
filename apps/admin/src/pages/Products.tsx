@@ -85,6 +85,7 @@ export function ProductsPage() {
         shortDesc: payload.shortDesc,
         description: payload.description,
         imageUrl: payload.imageUrl,
+        images: payload.images,
         specs: textToSpecs(payload.specsText),
         isFeatured: payload.isFeatured,
         isActive: payload.isActive,
@@ -92,7 +93,20 @@ export function ProductsPage() {
       return payload.id ? api.put(`/admin/products/${payload.id}`, body) : api.post('/admin/products', body);
     },
     onSuccess: () => { success('Product saved'); setOpen(false); invalidate(); },
-    onError: (e) => error(e instanceof ApiError ? e.message : 'Save failed'),
+    onError: (e) => {
+      if (e instanceof ApiError) {
+        const details = e.details as Record<string, string[] | undefined> | undefined;
+        const fieldErrors = details
+          ? Object.entries(details)
+              .map(([field, msgs]) => (Array.isArray(msgs) && msgs.length ? `${field}: ${msgs.join(', ')}` : ''))
+              .filter(Boolean)
+              .join('; ')
+          : '';
+        error(fieldErrors ? `${e.message}: ${fieldErrors}` : e.message);
+      } else {
+        error('Save failed');
+      }
+    },
   });
 
   const deleteMutation = useMutation({

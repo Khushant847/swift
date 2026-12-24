@@ -37,11 +37,17 @@ export function ProductImagesEditor({
   async function handleFiles(files: FileList | File[]) {
     const list = Array.from(files);
     if (!list.length) return;
+    const remaining = Math.max(0, 20 - value.length);
+    if (remaining === 0) {
+      error('Maximum 20 images per product.');
+      if (inputRef.current) inputRef.current.value = '';
+      return;
+    }
     setUploading(true);
     let next = [...value];
     let added = 0;
     try {
-      for (const file of list) {
+      for (const file of list.slice(0, remaining)) {
         const kind = mediaKindFromFile(file);
         if (!kind || !specForKind(preset, kind)) {
           error(`"${file.name}" is not a supported image for products.`);
@@ -63,6 +69,9 @@ export function ProductImagesEditor({
       if (added) {
         onChange(normalize(next));
         success(`${added} image${added > 1 ? 's' : ''} uploaded`);
+      }
+      if (list.length > remaining) {
+        error(`Only ${remaining} image${remaining > 1 ? 's' : ''} added — maximum 20 images per product.`);
       }
     } catch (err) {
       error(err instanceof ApiError ? err.message : 'Upload failed');

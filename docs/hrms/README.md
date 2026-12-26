@@ -1,0 +1,34 @@
+# Swift Workforce HRMS — Design & Implementation Docs
+
+Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), admin panel (`apps/admin`), and CMS API (`apps/backend`) remain untouched and independently deployable.
+
+## Phase status
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| 1 | Existing system audit | Complete (read-only; report delivered) |
+| 2 | Architecture & security design | Complete — documents below |
+| 3–11 | Foundation → Prod rollout | Blocked on Phase 2 design approval + missing inputs |
+
+## Phase 2 documents
+
+1. [`phase2-architecture.md`](./phase2-architecture.md) — system architecture diagram, module boundaries, workers, fault isolation, deployment plan, performance strategy.
+2. [`phase2-security.md`](./phase2-security.md) — authentication & single-plugin SSO bridge, 4-role RBAC matrix, threat model, security controls, audit design, secure SDLC gates.
+3. [`phase2-data-api.md`](./phase2-data-api.md) — PostgreSQL/Prisma data model, state machines, API specification, migration & backup strategy.
+
+## Key design decisions (need explicit approval)
+
+- **Independent HRMS stack:** separate repo/folder (`hrms/`), separate PostgreSQL database & credentials, separate deployment, separate workers. Zero writes to the CMS database; zero synchronous public-website ↔ HRMS calls.
+- **SSO bridge instead of native OIDC:** existing admin has custom HS256 JWT auth and a static sidebar with no plugin architecture. We will not rewrite public admin auth. A short-lived asymmetric-signed, single-use server-side bridge provides equivalent security guarantees now, with a documented path to OIDC Authorization Code + PKCE later.
+- **Modular monolith + separate workers:** appropriate for 30–100 employees; no microservices sprawl.
+- **ZKTeco adapter interface only in Phase 5:** exact device model/firmware is still unconfirmed; no protocol/SDK is assumed.
+
+## Phase 2 — 7-point report
+
+1. **Implemented:** Phase 2 design documents only (architecture, module boundaries, SSO/security, threat model, data model, API spec, performance & deployment plans). No application code, no DB changes, no deploy.
+2. **Why this approach:** Full isolation protects the live `swiftinstruments.co.in` website; a modular monolith with separate workers keeps operations simple while satisfying performance and fault-isolation requirements; an isolated SSO bridge avoids risky changes to the working CMS auth.
+3. **Files changed:** `docs/hrms/README.md`, `docs/hrms/phase2-architecture.md`, `docs/hrms/phase2-security.md`, `docs/hrms/phase2-data-api.md` (additive documentation only).
+4. **Security considerations:** Argon2id, MFA for privileged roles, 4-role server-side RBAC + resource-level authorization, asymmetric short-lived single-use SSO bridge tokens, private document storage, append-only audit, no biometric templates in HRMS, no secrets in frontend.
+5. **Performance considerations:** Independent infra, no shared CPU/DB with website, paginated indexed queries, no N+1, heavy jobs in BullMQ workers, documented p50/p95/p99 baseline and regression gates.
+6. **Tests performed:** Phase 2 is design-only; security/load/failure tests are specified in the documents and scheduled for Phase 3–10. Phase 1 read-only inspection remains the evidence base.
+7. **Remaining risks & dependencies:** ZKTeco model/firmware/connectivity, hosting & budget approval, email/SMS provider, exact shift/holiday/leave policy, statutory payroll rules, retention policy, brand palette confirmation, and approval to start Phase 3.

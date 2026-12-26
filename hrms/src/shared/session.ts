@@ -108,6 +108,7 @@ export async function loadSession(req: Request): Promise<SessionContext | null> 
       email: session.user.email,
       fullName: session.user.fullName,
       employeeId: session.user.employee?.id ?? null,
+      mfaEnabled: session.user.mfaEnabled,
       grants,
     },
   };

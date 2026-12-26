@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { AppError } from '../../shared/errors.js';
 import { loadSession, verifySessionCsrf } from '../../shared/session.js';
-import { assertPermission, requireRole, type HrmsRole, type Permission } from '../../shared/rbac.js';
+import { assertPermission, hasRole, requireRole, type HrmsRole, type Permission } from '../../shared/rbac.js';
 import { asyncHandler } from '../../shared/errors.js';
 
 export const requireAuth = asyncHandler(async (req: Request, _res: Response, next: NextFunction) => {
@@ -34,3 +34,12 @@ export const requirePermission = (permission: Permission) =>
       next(err);
     }
   };
+
+/** Owner and HR Admin must complete TOTP enrollment before privileged actions. */
+export const requireMfaForPrivileged = (req: Request, _res: Response, next: NextFunction) => {
+  if (!req.actor) return next(AppError.unauthorized());
+  if (hasRole(req.actor, ['SUPER_ADMIN', 'HR_ADMIN']) && !req.actor.mfaEnabled) {
+    return next(new AppError(403, 'MFA_SETUP_REQUIRED', 'Complete MFA setup before privileged actions'));
+  }
+  next();
+};

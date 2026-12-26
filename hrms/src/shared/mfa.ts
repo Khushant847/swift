@@ -2,8 +2,9 @@ import { randomToken, sha256Hex } from './crypto.js';
 import { getRedis } from './redis.js';
 import { AppError } from './errors.js';
 
-const otplib = (await import('otplib')).default as typeof import('otplib');
-export const authenticator = otplib.authenticator;
+import { authenticator } from 'otplib';
+
+export { authenticator };
 authenticator.options = { window: 1, step: 30, digits: 6 };
 
 export function generateTotpSecret(): string {

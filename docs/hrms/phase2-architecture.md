@@ -110,7 +110,7 @@ Workers are separate Docker processes with independent health checks, memory lim
 | Area | Design |
 | --- | --- |
 | Public website | Existing Vercel project `swift` untouched; no new dependencies or shared DB with HRMS |
-| HRMS web | Separate Vercel project (or separate host), custom domain e.g. `workforce.swiftinstruments.co.in`, HTTPS |
+| HRMS web | Separate Vercel project (or separate host), served at `swiftinstruments.co.in/workforce` via the website's conditional path rewrite (`HRMS_ORIGIN`), HTTPS; `basePath: '/workforce'` |
 | HRMS API + workers | Docker images on a private VM/managed container host (India region preferred), Nginx/reverse proxy, TLS, firewall allowing only HTTPS + private DB/Redis + device LAN port |
 | Database | Managed PostgreSQL, private network only, encrypted at rest, restricted app role (no DDL in prod), separate backup role |
 | Redis | Private, auth + TLS, no public exposure |

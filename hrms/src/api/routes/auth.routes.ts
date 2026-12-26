@@ -58,15 +58,34 @@ authRouter.post('/login', loginLimiter, validateBody(loginSchema), asyncHandler(
   const valid = await verifyPassword(password, user?.passwordHash);
   const identifier = hashIdentifier(email);
 
+  const now = new Date();
+  if (user?.lockedUntil && user.lockedUntil > now) {
+    await prisma.loginAttempt.create({
+      data: { identifier, ipAddress: req.ip || null, outcome: 'locked', reason: 'account_locked' },
+    });
+    throw AppError.tooMany('Account temporarily locked due to repeated failed logins');
+  }
   if (!user || !valid || !user.isActive) {
     inc('hrms_login_failed_total');
+    const failedCount = (user?.failedLogins ?? 0) + 1;
+    const lock = user && user.isActive && !user.lockedUntil && failedCount >= 5;
+    if (user && user.isActive) {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: lock
+          ? { failedLogins: 0, lockedUntil: new Date(now.getTime() + 15 * 60 * 1000) }
+          : { failedLogins: failedCount },
+      });
+    }
     await prisma.loginAttempt.create({
-      data: { identifier, ipAddress: req.ip || null, outcome: 'failed', reason: !user ? 'unknown_user' : !valid ? 'bad_password' : 'inactive' },
+      data: {
+        identifier,
+        ipAddress: req.ip || null,
+        outcome: lock ? 'locked' : 'failed',
+        reason: !user ? 'unknown_user' : !valid ? 'bad_password' : 'inactive',
+      },
     });
     throw AppError.unauthorized('Invalid email or password');
-  }
-  if (user.lockedUntil && user.lockedUntil > new Date()) {
-    throw AppError.tooMany('Account temporarily locked due to repeated failed logins');
   }
 
   if (user.mfaEnabled) {

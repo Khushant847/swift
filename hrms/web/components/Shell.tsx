@@ -8,13 +8,14 @@ import { useAuth } from '@/lib/auth';
 
 const MODULES = [
   { label: 'Dashboard', href: '/dashboard', enabled: true },
-  { label: 'Employees', href: '/dashboard#employees', enabled: true },
+  { label: 'Employees', href: '/employees', enabled: true },
   { label: 'Attendance', href: '#', enabled: false },
   { label: 'Tasks', href: '#', enabled: false },
   { label: 'Leave', href: '#', enabled: false },
   { label: 'Payroll', href: '#', enabled: false },
   { label: 'Reports', href: '#', enabled: false },
-  { label: 'Audit', href: '#', enabled: false },
+  { label: 'MFA', href: '/security/mfa', enabled: true },
+  { label: 'Admin', href: '/admin', enabled: true },
 ];
 
 export function Shell({ children, title }: { children: ReactNode; title: string }) {
@@ -46,7 +47,7 @@ export function Shell({ children, title }: { children: ReactNode; title: string 
 
       <div className="mx-auto grid max-w-7xl gap-6 px-4 py-6 lg:grid-cols-[220px_minmax(0,1fr)]">
         <nav aria-label="HRMS modules" className="flex gap-2 overflow-x-auto pb-1 lg:block lg:overflow-visible">
-          {MODULES.map((m) =>
+          {MODULES.filter((m) => m.label !== 'Admin' || grants.some((g) => g.role === 'SUPER_ADMIN')).map((m) =>
             m.enabled ? (
               <Link key={m.label} href={m.href} className="block shrink-0 rounded-lg px-3 py-2 text-sm font-medium text-navy hover:bg-white">
                 {m.label}

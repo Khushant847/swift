@@ -12,6 +12,7 @@ export interface Actor {
   email: string;
   fullName: string;
   employeeId: string | null;
+  mfaEnabled: boolean;
   grants: ActiveGrant[];
 }
 

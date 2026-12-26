@@ -5,6 +5,7 @@ import { AppError, errorHandler } from '../shared/errors.js';
 import { healthRouter } from './routes/health.routes.js';
 import { authRouter } from './routes/auth.routes.js';
 import { employeesRouter } from './routes/employees.routes.js';
+import { organizationRouter } from './routes/organization.routes.js';
 import { adminRouter } from './routes/admin.routes.js';
 
 export function createApp() {
@@ -24,6 +25,7 @@ export function createApp() {
   app.use('/health', healthRouter);
   app.use('/api/v1/auth', authRouter);
   app.use('/api/v1/employees', employeesRouter);
+  app.use('/api/v1', organizationRouter);
   app.use('/api/v1/admin', adminRouter);
 
   app.use((_req, _res, next) => next(AppError.notFound()));

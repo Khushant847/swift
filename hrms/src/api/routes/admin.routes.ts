@@ -3,12 +3,13 @@ import { z } from 'zod';
 import { getPrisma } from '../../shared/prisma.js';
 import { AppError, asyncHandler } from '../../shared/errors.js';
 import { recordAudit } from '../../shared/audit.js';
-import { requireAuth, requirePermission } from '../middleware/auth.js';
+import { requireAuth, requireMfaForPrivileged, requirePermission } from '../middleware/auth.js';
 import { validateBody, validateQuery } from '../middleware/validate.js';
 import { requireIdempotency, checkIdempotency, recordIdempotency } from '../middleware/idempotency.js';
 
 export const adminRouter = Router();
 adminRouter.use(requireAuth);
+adminRouter.use(requireMfaForPrivileged);
 
 const auditQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
@@ -34,6 +35,19 @@ adminRouter.get('/audit-logs', requirePermission('audit:read'), validateQuery(au
     })),
     nextCursor: rows.length === limit ? rows[rows.length - 1]!.id.toString() : null,
   });
+}));
+
+adminRouter.get('/grants', requirePermission('roles:manage'), asyncHandler(async (_req, res) => {
+  const rows = await getPrisma().roleGrant.findMany({
+    where: { revokedAt: null },
+    orderBy: { grantedAt: 'desc' },
+    take: 100,
+    select: {
+      id: true, userId: true, role: true, scopeDepartmentId: true, grantedAt: true,
+      user: { select: { email: true, fullName: true, isActive: true } },
+    },
+  });
+  return res.json({ success: true, data: rows });
 }));
 
 const grantSchema = z.object({

@@ -9,7 +9,8 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | 1 | Existing system audit | Complete (read-only; report delivered) |
 | 2 | Architecture & security design | Complete — documents below |
 | 3 | Independent foundation + `/workforce` path routing (Option A) | Complete (local verification; no HRMS prod deploy) |
-| 4–11 | Modules → Prod rollout | In progress after Phase 3 approval + missing inputs |
+| 4 | Foundation modules: auth hardening, Owner bootstrap, MFA gate, Organization + Employee CRUD, history, private S3 docs, Admin grants/audit | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
+| 5–11 | Attendance/biometric → Prod rollout | In progress after Phase 4 approval + missing inputs |
 
 ## Phase 2 documents
 

@@ -5,10 +5,10 @@ import {
   assertPayrollTransition, highestRole, type Actor,
 } from '../src/shared/rbac.js';
 
-const owner: Actor = { userId: 'u1', email: 'o@x.com', fullName: 'Owner', employeeId: null, grants: [{ role: 'SUPER_ADMIN', scopeDepartmentId: null }] };
-const hr: Actor = { userId: 'u2', email: 'h@x.com', fullName: 'HR', employeeId: 'e0', grants: [{ role: 'HR_ADMIN', scopeDepartmentId: null }] };
-const manager: Actor = { userId: 'u3', email: 'm@x.com', fullName: 'Mgr', employeeId: 'e1', grants: [{ role: 'MANAGER', scopeDepartmentId: 'dept-a' }] };
-const employee: Actor = { userId: 'u4', email: 'e@x.com', fullName: 'Emp', employeeId: 'e2', grants: [{ role: 'EMPLOYEE', scopeDepartmentId: null }] };
+const owner: Actor = { userId: 'u1', email: 'o@x.com', fullName: 'Owner', employeeId: null, mfaEnabled: true, grants: [{ role: 'SUPER_ADMIN', scopeDepartmentId: null }] };
+const hr: Actor = { userId: 'u2', email: 'h@x.com', fullName: 'HR', employeeId: 'e0', mfaEnabled: true, grants: [{ role: 'HR_ADMIN', scopeDepartmentId: null }] };
+const manager: Actor = { userId: 'u3', email: 'm@x.com', fullName: 'Mgr', employeeId: 'e1', mfaEnabled: false, grants: [{ role: 'MANAGER', scopeDepartmentId: 'dept-a' }] };
+const employee: Actor = { userId: 'u4', email: 'e@x.com', fullName: 'Emp', employeeId: 'e2', mfaEnabled: false, grants: [{ role: 'EMPLOYEE', scopeDepartmentId: null }] };
 
 test('highestRole and permission matrix', () => {
   assert.equal(highestRole(owner), 'SUPER_ADMIN');

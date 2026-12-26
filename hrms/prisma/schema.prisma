@@ -34,6 +34,7 @@ enum AttendanceStatus {
   WEEKLY_OFF
   HOLIDAY
   MISSING_PUNCH
+  LEAVE
 }
 
 enum TaskStatus {
@@ -347,6 +348,7 @@ model Task {
   template               TaskTemplate? @relation(fields: [templateId], references: [id])
   comments               TaskComment[]
   reviews                TaskReview[]
+  reminders              TaskReminder[]
   @@unique([templateId, scheduledDate])
   @@index([assignedToEmployeeId, status, dueAt])
   @@index([status, dueAt])
@@ -370,6 +372,17 @@ model TaskReview {
   note       String?
   decidedAt  DateTime @default(now())
   task       Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+}
+
+model TaskReminder {
+  id           String   @id @default(cuid())
+  taskId       String
+  reminderType String // DUE_SOON | OVERDUE
+  date         DateTime @db.Date
+  createdAt    DateTime @default(now())
+  task         Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  @@unique([taskId, reminderType, date])
+  @@index([reminderType, date])
 }
 
 // ── Module 6: Leave ────────────────────────────────────────────

@@ -5,6 +5,9 @@ import { logger } from '../shared/logger.js';
 import { finalizeAttendanceDay, syncDevicePunches } from '../shared/biometric/service.js';
 import { detectMissingPunches } from '../shared/attendance/service.js';
 import { assertDateKey } from '../shared/time.js';
+import {
+  detectOverdueTasks, generateRecurringTasks, scheduleDueSoonReminders,
+} from '../shared/tasks/service.js';
 
 export interface WorkerJobData {
   idempotencyKey: string;
@@ -44,14 +47,25 @@ export const jobHandlers: Record<QueueName, (job: Job<WorkerJobData>) => Promise
     logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Missing punch detection completed');
   },
   'recurring-task-generate': async (job) => {
-    // Phase 6: upsert Task by unique (templateId, scheduledDate)
-    logger.info({ jobId: job.id, queue: job.queueName }, 'Recurring task generation job received');
+    const dateKey = job.data.payload?.dateKey;
+    if (typeof dateKey !== 'string') throw new Error('recurring-task-generate requires payload.dateKey');
+    assertDateKey(dateKey);
+    const count = await generateRecurringTasks(dateKey);
+    logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Recurring task generation completed');
   },
   'task-reminders': async (job) => {
-    logger.info({ jobId: job.id, queue: job.queueName }, 'Task reminder job received');
+    const dateKey = job.data.payload?.dateKey;
+    if (typeof dateKey !== 'string') throw new Error('task-reminders requires payload.dateKey');
+    assertDateKey(dateKey);
+    const count = await scheduleDueSoonReminders(dateKey);
+    logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Task reminders scheduled');
   },
   'overdue-detect': async (job) => {
-    logger.info({ jobId: job.id, queue: job.queueName }, 'Overdue detection job received');
+    const dateKey = job.data.payload?.dateKey;
+    if (typeof dateKey !== 'string') throw new Error('overdue-detect requires payload.dateKey');
+    assertDateKey(dateKey);
+    const count = await detectOverdueTasks(dateKey);
+    logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Overdue detection completed');
   },
   'payroll-process': async (job) => {
     // Phase 7: Decimal calculations + statutory snapshots in a DB transaction

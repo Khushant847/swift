@@ -11,7 +11,8 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | 3 | Independent foundation + `/workforce` path routing (Option A) | Complete (local verification; no HRMS prod deploy) |
 | 4 | Foundation modules: auth hardening, Owner bootstrap, MFA gate, Organization + Employee CRUD, history, private S3 docs, Admin grants/audit | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 5 | Attendance (IST policy, shifts/holidays, corrections) + isolated biometric adapter interface | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
-| 6–11 | Tasks/leave → payroll → reports → prod rollout | Pending Phase 5 approval + missing inputs |
+| 6 | Tasks (state machine, templates, reminders, overdue) + Leave (two-stage approval, balances, IST working-day count, attendance sync) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
+| 7–11 | Payroll → reports → prod rollout | Pending Phase 7 approval + missing inputs |
 
 ## Phase 2 documents
 

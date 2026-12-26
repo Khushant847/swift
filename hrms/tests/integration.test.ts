@@ -15,6 +15,9 @@ import { hashPassword } from '../src/shared/crypto.js';
 import { registerBiometricAdapter } from '../src/shared/biometric/adapter.js';
 import { finalizeAttendanceDay, syncDevicePunches } from '../src/shared/biometric/service.js';
 import { istDateAsUtcDate, istDateStartUtc, parseHm } from '../src/shared/time.js';
+import {
+  detectOverdueTasks, generateRecurringTasks, scheduleDueSoonReminders,
+} from '../src/shared/tasks/service.js';
 
 const execFileAsync = promisify(execFile);
 const RUN = process.env.RUN_INTEGRATION === '1';
@@ -71,8 +74,11 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
   const createdDeviceIds: string[] = [];
   const createdShiftIds: string[] = [];
   const createdHolidayIds: string[] = [];
+  const createdTemplateIds: string[] = [];
+  const createdLeaveTypeIds: string[] = [];
   let managerClient: Client | null = null;
   let outsideEmployeeId = '';
+  let otherDeptId = '';
 
   try {
     await t.test('health/live and health/ready verify DB and Redis', async () => {
@@ -204,7 +210,8 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
     await t.test('manager scope prevents cross-department IDOR', async () => {
       const otherDept = await owner.request('POST', '/api/v1/departments', { name: `Other-${unique}` }, { 'Idempotency-Key': `other-dept-${unique}` });
       assert.equal(otherDept.status, 201);
-      createdDeptIds.push(otherDept.json.data.id);
+      otherDeptId = otherDept.json.data.id;
+      createdDeptIds.push(otherDeptId);
 
       const mgrEmail = `mgr-${unique}@swift.test`;
       const mgrHash = await hashPassword(`Mgr#${unique}#2026!Secure`);
@@ -416,6 +423,132 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       assert(audit.json.data.some((a: any) => a.action === 'attendance_correction_approved'));
       assert(audit.json.data.some((a: any) => a.action === 'attendance_finalized'));
     });
+
+    let leaveTypeId = '';
+
+    await t.test('Phase 6: task lifecycle, recurring dedupe, reminders and manager scope', async () => {
+      assert(managerClient);
+      const template = await owner.request('POST', '/api/v1/task-templates', {
+        title: `Daily check-${unique}`, recurrence: 'DAILY', priority: 'MEDIUM',
+        assignedToDepartmentId: deptId,
+      }, { 'Idempotency-Key': `tpl-${unique}` });
+      assert.equal(template.status, 201, JSON.stringify(template.json));
+      createdTemplateIds.push(template.json.data.id);
+
+      assert.equal(await generateRecurringTasks(dayKey), 1);
+      assert.equal(await generateRecurringTasks(dayKey), 0, 'same (templateId, scheduledDate) must not duplicate');
+
+      const list = await owner.request('GET', '/api/v1/tasks?limit=100');
+      assert.equal(list.status, 200);
+      const generated = list.json.data.find((t: any) => t.templateId === template.json.data.id);
+      assert(generated);
+      const taskId = generated.id as string;
+
+      // Manager can read department tasks but cannot start tasks assigned to no employee.
+      const forbiddenStart = await managerClient.request('POST', `/api/v1/tasks/${taskId}/start`, {}, { 'Idempotency-Key': `mgr-start-${unique}` });
+      assert.equal(forbiddenStart.status, 403);
+
+      assert.equal((await owner.request('POST', `/api/v1/tasks/${taskId}/start`, {}, { 'Idempotency-Key': `start-${unique}` })).status, 200);
+      assert.equal((await owner.request('POST', `/api/v1/tasks/${taskId}/submit`, {}, { 'Idempotency-Key': `submit-${unique}` })).status, 200);
+      assert.equal((await managerClient.request('POST', `/api/v1/tasks/${taskId}/comments`, { body: `Checked ${unique}` }, { 'Idempotency-Key': `cmt-${unique}` })).status, 201);
+      assert.equal((await managerClient.request('POST', `/api/v1/tasks/${taskId}/review`, { decision: 'APPROVED' }, { 'Idempotency-Key': `rev-${unique}` })).status, 200);
+      assert.equal((await managerClient.request('POST', `/api/v1/tasks/${taskId}/review`, { decision: 'APPROVED' }, { 'Idempotency-Key': `rev2-${unique}` })).status, 409);
+
+      // Outside-department task is invisible to manager (IDOR defense).
+      const outsideTask = await owner.request('POST', '/api/v1/tasks', {
+        title: `Outside task-${unique}`, assignedToDepartmentId: otherDeptId,
+      }, { 'Idempotency-Key': `out-task-${unique}` });
+      assert.equal(outsideTask.status, 201);
+      assert.equal((await managerClient.request('GET', `/api/v1/tasks/${outsideTask.json.data.id}`)).status, 404);
+
+      const overdueTask = await owner.request('POST', '/api/v1/tasks', {
+        title: `Overdue task-${unique}`, assignedToDepartmentId: deptId,
+        dueAt: '2020-01-01T00:00:00.000Z',
+      }, { 'Idempotency-Key': `overdue-${unique}` });
+      assert.equal(overdueTask.status, 201);
+      assert.equal(await scheduleDueSoonReminders(dayKey), 0);
+      assert((await detectOverdueTasks(dayKey)) >= 1);
+      assert.equal(await detectOverdueTasks(dayKey), 0, 'overdue reminders must be idempotent');
+
+      const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
+      assert(audit.json.data.some((a: any) => a.action === 'task_review'));
+    });
+
+    await t.test('Phase 6: leave two-stage approval, balance decrement, attendance sync and cancel refund', async () => {
+      assert(managerClient);
+      const leaveType = await owner.request('POST', '/api/v1/leave-types', {
+        name: `CL-${unique}`, isPaid: true, annualQuota: 12,
+      }, { 'Idempotency-Key': `lt-${unique}` });
+      assert.equal(leaveType.status, 201, JSON.stringify(leaveType.json));
+      leaveTypeId = leaveType.json.data.id;
+      createdLeaveTypeIds.push(leaveTypeId);
+
+      const balance = await owner.request('POST', '/api/v1/leave/balances', {
+        employeeId, leaveTypeId, year: 2026, opening: 10,
+      }, { 'Idempotency-Key': `bal-${unique}` });
+      assert.equal(balance.status, 201, JSON.stringify(balance.json));
+
+      // Link an EMPLOYEE user to the test employee so the employee applies for their own leave.
+      const empEmail = `empuser-${unique}@swift.test`;
+      const empUser = await prisma.user.create({
+        data: {
+          email: empEmail, fullName: 'Leave Applicant',
+          passwordHash: await hashPassword(`Emp#${unique}#2026!Secure`),
+          grants: { create: [{ role: 'EMPLOYEE', grantedBy: 'SYSTEM' }] },
+        },
+      });
+      createdUserIds.push(empUser.id);
+      await prisma.employee.update({ where: { id: employeeId }, data: { userId: empUser.id } });
+      const empClient = makeClient(base);
+      assert.equal((await empClient.request('POST', '/api/v1/auth/login', {
+        email: empEmail, password: `Emp#${unique}#2026!Secure`,
+      })).status, 200);
+
+      // Manager cannot file leave on behalf of an employee.
+      const managerApply = await managerClient.request('POST', '/api/v1/leave/requests', {
+        employeeId, leaveTypeId, fromDate: '2026-12-21', toDate: '2026-12-22',
+        reason: `Unauthorized proxy ${unique}`,
+      }, { 'Idempotency-Key': `mgr-apply-${unique}` });
+      assert.equal(managerApply.status, 403);
+
+      const applied = await empClient.request('POST', '/api/v1/leave/requests', {
+        employeeId, leaveTypeId, fromDate: '2026-12-21', toDate: '2026-12-22',
+        reason: `Family leave ${unique}`,
+      }, { 'Idempotency-Key': `apply-${unique}` });
+      assert.equal(applied.status, 201, JSON.stringify(applied.json));
+      assert.equal(applied.json.data.status, 'PENDING');
+      assert.equal(Number(applied.json.data.days), 2);
+      const requestId = applied.json.data.id as string;
+
+      assert.equal((await managerClient.request('POST', `/api/v1/leave/requests/${requestId}/manager-decision`,
+        { decision: 'APPROVED' }, { 'Idempotency-Key': `mgr-dec-${unique}` })).status, 200);
+      assert.equal((await managerClient.request('POST', `/api/v1/leave/requests/${requestId}/hr-decision`,
+        { decision: 'APPROVED' }, { 'Idempotency-Key': `mgr-hr-${unique}` })).status, 403);
+      assert.equal((await owner.request('POST', `/api/v1/leave/requests/${requestId}/hr-decision`,
+        { decision: 'APPROVED' }, { 'Idempotency-Key': `hr-dec-${unique}` })).status, 200);
+
+      const afterBalance = await prisma.leaveBalance.findUniqueOrThrow({
+        where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year: 2026 } },
+      });
+      assert.equal(afterBalance.used, 2);
+      const leaveDays = await prisma.attendanceDay.findMany({
+        where: { employeeId, workDate: { in: [istDateAsUtcDate('2026-12-21'), istDateAsUtcDate('2026-12-22')] } },
+      });
+      assert.equal(leaveDays.length, 2);
+      assert(leaveDays.every((d) => d.status === 'LEAVE' && d.source === 'leave'));
+
+      assert.equal((await empClient.request('POST', `/api/v1/leave/requests/${requestId}/cancel`, {},
+        { 'Idempotency-Key': `cancel-${unique}` })).status, 200);
+      const refunded = await prisma.leaveBalance.findUniqueOrThrow({
+        where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year: 2026 } },
+      });
+      assert.equal(refunded.used, 0);
+      assert.equal(await prisma.attendanceDay.count({ where: { employeeId, source: 'leave' } }), 0);
+
+      const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
+      assert(audit.json.data.some((a: any) => a.action === 'leave_hr_decision'));
+      assert(audit.json.data.some((a: any) => a.action === 'leave_cancelled'));
+    });
   } finally {
     // Remove only rows created by this test; audit logs remain append-only.
     const daysToDelete = await prisma.attendanceDay.findMany({
@@ -428,6 +561,15 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
     await prisma.device.deleteMany({ where: { id: { in: createdDeviceIds } } });
     await prisma.shift.deleteMany({ where: { id: { in: createdShiftIds } } });
     await prisma.holiday.deleteMany({ where: { id: { in: createdHolidayIds } } });
+    await prisma.leaveRequest.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });
+    await prisma.leaveBalance.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });
+    await prisma.leaveType.deleteMany({ where: { id: { in: createdLeaveTypeIds } } });
+    await prisma.task.deleteMany({ where: { OR: [{ createdBy: { in: createdUserIds } }, { templateId: { in: createdTemplateIds } }] } });
+    await prisma.taskTemplate.deleteMany({ where: { id: { in: createdTemplateIds } } });
+    await prisma.employee.updateMany({
+      where: { id: { in: createdEmployeeIds }, userId: { not: null } },
+      data: { userId: null },
+    });
     await prisma.employee.deleteMany({ where: { id: { in: createdEmployeeIds } } });
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
     await prisma.designation.deleteMany({ where: { id: { in: createdDesignationIds } } });

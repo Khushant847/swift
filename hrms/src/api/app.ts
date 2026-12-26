@@ -8,6 +8,8 @@ import { employeesRouter } from './routes/employees.routes.js';
 import { organizationRouter } from './routes/organization.routes.js';
 import { adminRouter } from './routes/admin.routes.js';
 import { attendanceRouter } from './routes/attendance.routes.js';
+import { tasksRouter } from './routes/tasks.routes.js';
+import { leaveRouter } from './routes/leave.routes.js';
 
 export function createApp() {
   const app = express();
@@ -29,6 +31,8 @@ export function createApp() {
   app.use('/api/v1', organizationRouter);
   app.use('/api/v1/admin', adminRouter);
   app.use('/api/v1/attendance', attendanceRouter);
+  app.use('/api/v1', tasksRouter);
+  app.use('/api/v1', leaveRouter);
 
   app.use((_req, _res, next) => next(AppError.notFound()));
   app.use(errorHandler);

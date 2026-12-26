@@ -98,7 +98,7 @@ publicRouter.get(
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           take,
           skip,
-          include: { images: { orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }], select: { id: true, url: true, altText: true, sortOrder: true, isPrimary: true } } },
+          include: { images: { orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }, { createdAt: 'asc' }], select: { id: true, url: true, altText: true, sortOrder: true, isPrimary: true } } },
         }),
         prisma.product.count({ where }),
       ]);
@@ -116,7 +116,7 @@ publicRouter.get(
   '/products/:slug',
   asyncHandler(async (req, res) => {
     const requested = req.params.slug;
-    const productInclude = { images: { orderBy: [{ sortOrder: 'asc' as const }, { createdAt: 'asc' as const }], select: { id: true, url: true, altText: true, sortOrder: true, isPrimary: true } } };
+    const productInclude = { images: { orderBy: [{ isPrimary: 'desc' as const }, { sortOrder: 'asc' as const }, { createdAt: 'asc' as const }], select: { id: true, url: true, altText: true, sortOrder: true, isPrimary: true } } };
     let product: any = null;
     try {
       product = await prisma.product.findFirst({

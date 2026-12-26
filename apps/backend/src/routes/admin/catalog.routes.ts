@@ -19,7 +19,7 @@ export const catalogRouter = Router();
 
 // -- Products & Services ------------------------------------------------
 const productImageSelect = { id: true, url: true, altText: true, sortOrder: true, isPrimary: true } as const;
-const productInclude = { images: { orderBy: [{ sortOrder: 'asc' as const }, { createdAt: 'asc' as const }], select: productImageSelect } };
+const productInclude = { images: { orderBy: [{ isPrimary: 'desc' as const }, { sortOrder: 'asc' as const }, { createdAt: 'asc' as const }], select: productImageSelect } };
 
 function normalizeProductImages(input: unknown, fallbackImageUrl?: string | null) {
   const raw = Array.isArray(input) ? input : [];

@@ -53,6 +53,7 @@ export function ProductsPage() {
   const [editing, setEditing] = useState<Product | null>(null);
   const [open, setOpen] = useState(false);
   const [deleting, setDeleting] = useState<Product | null>(null);
+  const [uploadingImages, setUploadingImages] = useState(false);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(search), 300);
@@ -76,7 +77,8 @@ export function ProductsPage() {
   const categories = useMemo(() => Array.from(new Set((allProducts ?? data ?? []).map((p) => p.category))), [allProducts, data]);
 
   const saveMutation = useMutation({
-    mutationFn: (payload: ProductForm & { id?: string }) => {
+    mutationFn: async (payload: ProductForm & { id?: string }) => {
+      if (uploadingImages) throw new Error('Please wait for all image uploads to finish before saving.');
       const body = {
         title: payload.title,
         // Empty slug means "auto-generate from title" — only send it when set.
@@ -90,10 +92,23 @@ export function ProductsPage() {
         isFeatured: payload.isFeatured,
         isActive: payload.isActive,
       };
-      return payload.id ? api.put(`/admin/products/${payload.id}`, body) : api.post('/admin/products', body);
+      const expectedImages = body.images.length;
+      const saved = payload.id
+        ? await api.put<Product>(`/admin/products/${payload.id}`, body)
+        : await api.post<Product>('/admin/products', body);
+      return { saved, expectedImages };
     },
-    onSuccess: () => { success('Product saved'); setOpen(false); invalidate(); },
-    onError: (e) => error(e instanceof ApiError ? e.message : 'Save failed'),
+    onSuccess: ({ saved, expectedImages }) => {
+      invalidate();
+      const savedCount = saved.images?.length ?? 0;
+      if (savedCount !== expectedImages) {
+        error(`Only ${savedCount} of ${expectedImages} images were saved. Please check the image list and save again.`);
+        return;
+      }
+      success(`Product saved (${savedCount} image${savedCount === 1 ? '' : 's'})`);
+      setOpen(false);
+    },
+    onError: (e) => error(e instanceof ApiError ? e.message : e instanceof Error ? e.message : 'Save failed'),
   });
 
   const deleteMutation = useMutation({
@@ -104,7 +119,9 @@ export function ProductsPage() {
 
   function openEdit(p: Product) {
     const images = (p.images && p.images.length ? p.images : p.imageUrl ? [{ url: p.imageUrl, isPrimary: true, sortOrder: 0 }] : [])
-      .map((img, idx) => ({ url: img.url, altText: img.altText || '', sortOrder: idx, isPrimary: Boolean(img.isPrimary) }));
+      .map((img, idx) => ({ url: img.url, altText: img.altText || '', sortOrder: idx, isPrimary: Boolean(img.isPrimary) }))
+      .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.sortOrder - b.sortOrder)
+      .map((img, idx) => ({ ...img, sortOrder: idx }));
     if (images.length && !images.some((i) => i.isPrimary)) images[0].isPrimary = true;
     setForm({ title: p.title, slug: p.slug || '', category: p.category, shortDesc: p.shortDesc || '', description: p.description, imageUrl: p.imageUrl || '', images, specsText: specsToText(p.specs), isFeatured: p.isFeatured, isActive: p.isActive });
     setEditing(p);
@@ -191,9 +208,9 @@ export function ProductsPage() {
         size="xl"
         footer={
           <>
-            <button className="btn-outline" onClick={() => setOpen(false)}>Cancel</button>
-            <button className="btn-primary" disabled={!form.title || !form.category || saveMutation.isPending} onClick={() => saveMutation.mutate({ ...form, ...(editing ? { id: editing.id } : {}) })}>
-              {saveMutation.isPending ? 'Saving…' : 'Save product'}
+            <button className="btn-outline" disabled={uploadingImages || saveMutation.isPending} onClick={() => setOpen(false)}>Cancel</button>
+            <button className="btn-primary" disabled={!form.title || !form.category || uploadingImages || saveMutation.isPending} onClick={() => saveMutation.mutate({ ...form, ...(editing ? { id: editing.id } : {}) })}>
+              {uploadingImages ? 'Waiting for uploads…' : saveMutation.isPending ? 'Saving…' : 'Save product'}
             </button>
           </>
         }
@@ -220,7 +237,11 @@ export function ProductsPage() {
           <Field label="Short Description" hint="Shown on cards and listings"><input className="input" value={form.shortDesc} onChange={(e) => setForm((f) => ({ ...f, shortDesc: e.target.value }))} /></Field>
           <Field label="Full Description" required><RichTextEditor value={form.description} onChange={(html) => setForm((f) => ({ ...f, description: html }))} /></Field>
           <Field label="Product Images" hint="Upload multiple images, set a primary image, and remove any image before saving.">
-            <ProductImagesEditor value={form.images} onChange={(images) => setForm((f) => ({ ...f, images, imageUrl: images.find((i) => i.isPrimary)?.url || images[0]?.url || '' }))} />
+            <ProductImagesEditor
+              value={form.images}
+              onUploadingChange={setUploadingImages}
+              onChange={(images) => setForm((f) => ({ ...f, images, imageUrl: images.find((i) => i.isPrimary)?.url || images[0]?.url || '' }))}
+            />
           </Field>
           <Field label="Specifications" hint="One per line, format: Label: Value">
             <textarea className="input min-h-[100px] font-mono text-xs" value={form.specsText} onChange={(e) => setForm((f) => ({ ...f, specsText: e.target.value }))} placeholder={'Readability: 0.001 g\nCapacity: 220 g\nWarranty: 2 Years'} />

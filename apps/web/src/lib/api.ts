@@ -232,7 +232,9 @@ export async function getProduct(slug: string): Promise<Product | null> {
     return null;
   }
   try {
-    const res = await fetchApi(path, { tags: ['products'] });
+    // Product images can be added/edited in the admin at any time; always read
+    // fresh from the API so the public gallery never shows a stale first image.
+    const res = await fetchApi(path, { revalidate: 0, tags: ['products'] });
     if (res.status === 404) return null;
     if (!res.ok) {
       throw new ApiFetchError(`HTTP ${res.status}`, path, res.status);

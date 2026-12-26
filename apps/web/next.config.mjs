@@ -9,6 +9,11 @@ const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
 // the `web` → `backend` binding at runtime; API_URL remains the override for
 // standalone deployments.
 const serverApiUrl = (process.env.BACKEND_URL || process.env.API_URL || apiUrl).replace(/\/+$/, '');
+// Independent Swift Workforce HRMS deployment origin. When set, /workforce/* on
+// this domain proxies to the separate HRMS deployment (own DB, secrets, workers).
+// Website code, dependencies and database are untouched; HRMS downtime only
+// affects /workforce/*, never the public site or /admin.
+const workforceOrigin = (process.env.HRMS_ORIGIN || '').replace(/\/+$/, '');
 const apiHost = (() => {
   try {
     return new URL(serverApiUrl);
@@ -72,6 +77,11 @@ const nextConfig = {
   },
   async rewrites() {
     return [
+      // Option A: same-domain path routing to an independent HRMS deployment.
+      // Only active when HRMS_ORIGIN is configured; cookies are Path=/workforce.
+      ...(workforceOrigin
+        ? [{ source: '/workforce/:path*', destination: `${workforceOrigin}/workforce/:path*` }]
+        : []),
       // The footer's "Sitemap" link points at /sitemap; Next.js reserves
       // sitemap.ts for the /sitemap.xml metadata route, so the human-readable
       // page lives at /sitemap-page and is rewritten to the linked URL.

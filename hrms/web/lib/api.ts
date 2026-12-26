@@ -1,6 +1,7 @@
 import type { ApiResult } from './types';
 
-const API_BASE = (process.env.NEXT_PUBLIC_HRMS_API_URL || '').replace(/\/+$/, '');
+// Same-origin under /workforce; Next.js rewrites /workforce/api/* to the HRMS API.
+const API_BASE = (process.env.NEXT_PUBLIC_HRMS_API_URL || '/workforce').replace(/\/+$/, '');
 
 export class HrmsApiError extends Error {
   status: number;

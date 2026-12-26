@@ -8,6 +8,9 @@ const hrmsRoot = dirname(fileURLToPath(import.meta.url));
 const nextConfig = {
   output: 'standalone',
   outputFileTracingRoot: hrmsRoot,
+  // Option A: served under swiftinstruments.co.in/workforce on the same domain.
+  // Next.js prefixes <Link>, router.push and rewrites automatically.
+  basePath: '/workforce',
   reactStrictMode: true,
   poweredByHeader: false,
   async headers() {

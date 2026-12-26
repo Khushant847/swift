@@ -4,6 +4,8 @@ import type { Request, Response } from 'express';
 import { redactAuditValue, hashIdentifier } from '../src/shared/audit.js';
 import { originGuard, noSensitiveCaching } from '../src/api/middleware/security.js';
 import { renderMetrics, inc } from '../src/shared/metrics.js';
+import { setSessionCookies, clearSessionCookies, CSRF_COOKIE_NAME } from '../src/shared/session.js';
+import { env } from '../src/shared/config.js';
 
 test('audit redaction removes secrets recursively', () => {
   const redacted = redactAuditValue({
@@ -36,6 +38,23 @@ test('noSensitiveCaching sets private no-store', () => {
   const headers: Record<string, string> = {};
   noSensitiveCaching({} as Request, { setHeader: (k: string, v: string) => { headers[k] = v; } } as unknown as Response, () => {});
   assert.match(headers['Cache-Control'] ?? '', /private, no-store/);
+});
+
+test('Option A cookies are scoped to /workforce and HttpOnly for sessions', () => {
+  const calls: Array<{ name: string; opts: Record<string, unknown> }> = [];
+  const res = { cookie: (name: string, _value: string, opts: Record<string, unknown>) => calls.push({ name, opts }),
+    clearCookie: (name: string, opts: Record<string, unknown>) => calls.push({ name, opts }) } as unknown as Response;
+  setSessionCookies(res, 'session.token', 'csrf.token');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]!.name, env.SESSION_COOKIE_NAME);
+  assert.equal(calls[0]!.opts.path, '/workforce');
+  assert.equal(calls[0]!.opts.httpOnly, true);
+  assert.equal(calls[0]!.opts.sameSite, 'lax');
+  assert.equal(calls[1]!.name, CSRF_COOKIE_NAME);
+  assert.equal(calls[1]!.opts.path, '/workforce');
+  clearSessionCookies(res);
+  assert.equal(calls[2]!.opts.path, '/workforce');
+  assert.equal(calls[3]!.opts.path, '/workforce');
 });
 
 test('metrics expose counters with no PII', () => {

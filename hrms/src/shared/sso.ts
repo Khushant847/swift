@@ -23,7 +23,11 @@ export function isAllowedRedirect(uri: string | undefined): boolean {
   try {
     const parsed = new URL(uri);
     const allowed = env.BRIDGE_ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean);
-    return allowed.includes(parsed.origin);
+    if (!allowed.includes(parsed.origin)) return false;
+    if (env.BRIDGE_REQUIRED_PATH_PREFIX && !parsed.pathname.startsWith(env.BRIDGE_REQUIRED_PATH_PREFIX)) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }

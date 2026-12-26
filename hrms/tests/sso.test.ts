@@ -52,6 +52,12 @@ test('rejects tampered signature, wrong issuer/audience, expired, long-lived, mi
   await assert.rejects(async () => verifyBridgeToken(await makeToken({ redirect_uri: 'https://evil.test/cb' }), publicPem, 'state-1234567890'), /redirect URI/);
   assert.equal(isAllowedRedirect(validRedirect), true);
   assert.equal(isAllowedRedirect('https://evil.test/cb'), false);
+
+  // Same-domain Option A: callback must stay inside /workforce/
+  env.BRIDGE_REQUIRED_PATH_PREFIX = '/workforce/';
+  assert.equal(isAllowedRedirect('https://swiftinstruments.co.in/workforce/auth/bridge'), true);
+  assert.equal(isAllowedRedirect('https://swiftinstruments.co.in/admin/bridge'), false);
+  env.BRIDGE_REQUIRED_PATH_PREFIX = '';
 });
 
 test('rejects tokens without purpose/jti/nonce', async () => {

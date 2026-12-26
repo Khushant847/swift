@@ -18,8 +18,8 @@ export function setSessionCookies(res: Response, token: string, csrfToken: strin
   res.cookie(env.SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     secure: isProd,
-    sameSite: 'lax', // top-level navigation from the CMS admin bridge across subdomains
-    path: '/',
+    sameSite: 'lax', // top-level navigation from the CMS admin bridge on the same site
+    path: env.COOKIE_PATH, // /workforce — never sent to website or /admin
     maxAge: env.SESSION_IDLE_MINUTES * 60 * 1000,
   });
   // Double-submit CSRF token readable by the HRMS frontend only; verified against DB hash.
@@ -27,14 +27,14 @@ export function setSessionCookies(res: Response, token: string, csrfToken: strin
     httpOnly: false,
     secure: isProd,
     sameSite: 'lax',
-    path: '/',
+    path: env.COOKIE_PATH,
     maxAge: env.SESSION_IDLE_MINUTES * 60 * 1000,
   });
 }
 
 export function clearSessionCookies(res: Response): void {
   for (const name of [env.SESSION_COOKIE_NAME, CSRF_COOKIE_NAME]) {
-    res.clearCookie(name, { httpOnly: name === env.SESSION_COOKIE_NAME, secure: isProd, sameSite: 'lax', path: '/' });
+    res.clearCookie(name, { httpOnly: name === env.SESSION_COOKIE_NAME, secure: isProd, sameSite: 'lax', path: env.COOKIE_PATH });
   }
 }
 

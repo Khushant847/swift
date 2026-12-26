@@ -8,7 +8,8 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | --- | --- | --- |
 | 1 | Existing system audit | Complete (read-only; report delivered) |
 | 2 | Architecture & security design | Complete — documents below |
-| 3–11 | Foundation → Prod rollout | Blocked on Phase 2 design approval + missing inputs |
+| 3 | Independent foundation + `/workforce` path routing (Option A) | Complete (local verification; no HRMS prod deploy) |
+| 4–11 | Modules → Prod rollout | In progress after Phase 3 approval + missing inputs |
 
 ## Phase 2 documents
 
@@ -19,6 +20,7 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 ## Key design decisions (need explicit approval)
 
 - **Independent HRMS stack:** separate repo/folder (`hrms/`), separate PostgreSQL database & credentials, separate deployment, separate workers. Zero writes to the CMS database; zero synchronous public-website ↔ HRMS calls.
+- **Option A routing (approved):** HRMS is served at `swiftinstruments.co.in/workforce` through a conditional same-origin rewrite to the independent HRMS deployment; cookies are scoped to `Path=/workforce` and SSO callbacks locked to `/workforce/`. See [`phase3-workforce-routing.md`](./phase3-workforce-routing.md).
 - **SSO bridge instead of native OIDC:** existing admin has custom HS256 JWT auth and a static sidebar with no plugin architecture. We will not rewrite public admin auth. A short-lived asymmetric-signed, single-use server-side bridge provides equivalent security guarantees now, with a documented path to OIDC Authorization Code + PKCE later.
 - **Modular monolith + separate workers:** appropriate for 30–100 employees; no microservices sprawl.
 - **ZKTeco adapter interface only in Phase 5:** exact device model/firmware is still unconfirmed; no protocol/SDK is assumed.

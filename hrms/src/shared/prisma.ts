@@ -1,0 +1,26 @@
+import { PrismaClient } from '@prisma/client';
+import { env } from './config.js';
+
+function withPool(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set('connection_limit', '10');
+    parsed.searchParams.set('pool_timeout', '20');
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+const globalForPrisma = globalThis as unknown as { hrmsPrisma?: PrismaClient };
+
+/** Lazy singleton — importing config/crypto in tests does not open a DB connection. */
+export function getPrisma(): PrismaClient {
+  if (!globalForPrisma.hrmsPrisma) {
+    globalForPrisma.hrmsPrisma = new PrismaClient({
+      datasources: { db: { url: withPool(env.DATABASE_URL) } },
+      log: env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+    });
+  }
+  return globalForPrisma.hrmsPrisma;
+}

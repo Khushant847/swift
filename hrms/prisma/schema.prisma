@@ -1,0 +1,552 @@
+// Swift Workforce HRMS — independent PostgreSQL schema.
+// No foreign keys, shared tables, or credentials with the Swift Instruments CMS DB.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum HrmsRole {
+  SUPER_ADMIN
+  HR_ADMIN
+  MANAGER
+  EMPLOYEE
+}
+
+enum EmploymentStatus {
+  ONBOARDING
+  ACTIVE
+  ON_LEAVE
+  SUSPENDED
+  OFFBOARDED
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  HALF_DAY
+  LATE
+  EARLY_DEPARTURE
+  WEEKLY_OFF
+  HOLIDAY
+  MISSING_PUNCH
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  SUBMITTED_FOR_REVIEW
+  COMPLETED
+  REJECTED
+}
+
+enum Recurrence {
+  NONE
+  DAILY
+  WEEKLY
+  MONTHLY
+}
+
+enum LeaveStatus {
+  PENDING
+  MANAGER_APPROVED
+  HR_APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum PayrollStatus {
+  DRAFT
+  HR_VERIFIED
+  HR_APPROVED
+  OWNER_APPROVED
+  LOCKED
+  REVERSED
+}
+
+// ── Module 1: Auth & RBAC ──────────────────────────────────────
+model User {
+  id             String    @id @default(cuid())
+  email          String    @unique
+  passwordHash   String? // Argon2id PHC string; null for SSO-only accounts
+  fullName       String
+  isActive       Boolean   @default(true)
+  mfaEnabled     Boolean   @default(false)
+  mfaSecretEnc   String? // AES-256-GCM encrypted TOTP secret
+  failedLogins   Int       @default(0)
+  lockedUntil    DateTime?
+  lastLoginAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  employee       Employee?
+  grants         RoleGrant[]
+  sessions       Session[]
+  ssoLinks       SsoLink[]
+  passwordHistory PasswordHistory[]
+  resetTokens    PasswordResetToken[]
+}
+
+model PasswordHistory {
+  id           String   @id @default(cuid())
+  userId       String
+  passwordHash String
+  createdAt    DateTime @default(now())
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId, createdAt])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique // SHA-256 of single-use token
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId, usedAt])
+}
+
+model RoleGrant {
+  id                String    @id @default(cuid())
+  userId            String
+  role              HrmsRole
+  scopeDepartmentId String? // MANAGER scope; null = global for HR/Owner
+  grantedBy         String
+  grantedAt         DateTime  @default(now())
+  revokedAt         DateTime?
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId, revokedAt])
+}
+
+model Session {
+  id            String    @id @default(cuid())
+  userId        String
+  jti           String    @unique
+  csrfTokenHash String
+  expiresAt     DateTime
+  lastSeenAt    DateTime  @default(now())
+  revokedAt     DateTime?
+  ipAddress     String?
+  userAgent     String?
+  createdAt     DateTime  @default(now())
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId, revokedAt])
+}
+
+model SsoLink {
+  id        String   @id @default(cuid())
+  userId    String
+  cmsAdminId String  @unique // external mapping only; no CMS DB FK
+  linkedAt  DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model LoginAttempt {
+  id          String   @id @default(cuid())
+  identifier  String // hashed email or IP to avoid plaintext PII in logs
+  ipAddress   String?
+  outcome     String // success | failed | locked | mfa_failed
+  reason      String?
+  createdAt   DateTime @default(now())
+  @@index([identifier, createdAt])
+  @@index([createdAt, outcome])
+}
+
+// ── Module 2: Employee ─────────────────────────────────────────
+model Department {
+  id        String     @id @default(cuid())
+  name      String     @unique
+  headUserId String?
+  employees Employee[]
+}
+
+model Designation {
+  id           String     @id @default(cuid())
+  title        String     @unique
+  departmentId String?
+}
+
+model Employee {
+  id                  String           @id @default(cuid())
+  employeeCode        String           @unique
+  userId              String?          @unique
+  fullName            String
+  email               String           @unique
+  phone               String?
+  departmentId        String
+  designationId       String?
+  reportingManagerId  String?
+  joiningDate         DateTime         @db.Date
+  exitDate            DateTime?        @db.Date
+  status              EmploymentStatus @default(ACTIVE)
+  shiftId             String?
+  emergencyContactEnc String?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+  deletedAt           DateTime?
+  user                User?            @relation(fields: [userId], references: [id])
+  department          Department       @relation(fields: [departmentId], references: [id])
+  documents           Document[]
+  history             EmployeeHistory[]
+  attendance          AttendanceDay[]
+  leaveRequests       LeaveRequest[]
+  salaryStructures    SalaryStructure[]
+  payrollItems        PayrollItem[]
+  advances            SalaryAdvance[]
+  @@index([departmentId, status])
+  @@index([reportingManagerId])
+}
+
+model EmployeeHistory {
+  id         String   @id @default(cuid())
+  employeeId String
+  field      String
+  oldValue   String?
+  newValue   String?
+  changedBy  String
+  effectiveAt DateTime @default(now())
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  @@index([employeeId, effectiveAt])
+}
+
+model Document {
+  id          String   @id @default(cuid())
+  employeeId  String
+  kind        String
+  s3Key       String   @unique
+  mimeType    String
+  sizeBytes   Int
+  uploadedBy  String
+  uploadedAt  DateTime @default(now())
+  employee    Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  @@index([employeeId])
+}
+
+// ── Modules 3 & 4: Attendance & Biometric Adapter ──────────────
+model Shift {
+  id                        String   @id @default(cuid())
+  name                      String   @unique
+  startTime                 String // "09:00" IST
+  endTime                   String
+  graceMinutes              Int      @default(15)
+  breakMinutes              Int      @default(0)
+  weeklyOffDays             Int[] // 0=Sunday..6=Saturday (HR-configurable)
+  alternateSaturdayPattern  String? // HR-configurable, never hardcoded
+  effectiveFrom             DateTime @db.Date
+  isActive                  Boolean  @default(true)
+}
+
+model Holiday {
+  id      String   @id @default(cuid())
+  name    String
+  date    DateTime @unique @db.Date
+  isPaid  Boolean  @default(true)
+}
+
+model Device {
+  id         String    @id @default(cuid())
+  name       String    @unique
+  model      String?
+  firmware   String?
+  lanHost    String?
+  lastSyncAt DateTime?
+  status     String    @default("UNKNOWN")
+  syncRuns   DeviceSyncRun[]
+}
+
+model DeviceSyncRun {
+  id            String    @id @default(cuid())
+  deviceId      String
+  startedAt     DateTime  @default(now())
+  finishedAt    DateTime?
+  status        String
+  receivedCount Int       @default(0)
+  insertedCount Int       @default(0)
+  error         String?
+  device        Device    @relation(fields: [deviceId], references: [id])
+  @@index([deviceId, startedAt])
+}
+
+model BiometricRawEvent {
+  id           String   @id @default(cuid())
+  deviceId     String
+  deviceUserId String
+  punchTsUtc   DateTime
+  punchType    String?
+  rawHash      String // dedupe key from normalized device payload
+  syncedAt     DateTime @default(now())
+  @@unique([deviceId, rawHash])
+  @@index([deviceUserId, punchTsUtc])
+}
+
+model AttendanceDay {
+  id              String           @id @default(cuid())
+  employeeId      String
+  workDate        DateTime         @db.Date
+  firstInUtc      DateTime?
+  lastOutUtc      DateTime?
+  workedMinutes   Int              @default(0)
+  overtimeMinutes Int              @default(0)
+  status          AttendanceStatus
+  source          String // biometric | manual
+  isCorrected     Boolean          @default(false)
+  finalizedAt     DateTime?
+  employee        Employee         @relation(fields: [employeeId], references: [id])
+  corrections     AttendanceCorrection[]
+  @@unique([employeeId, workDate])
+  @@index([workDate, status])
+}
+
+model AttendanceCorrection {
+  id               String        @id @default(cuid())
+  attendanceDayId  String
+  requestedBy      String
+  reason           String
+  proposedJson     Json
+  approvedBy       String?
+  status           String        @default("PENDING")
+  decidedAt        DateTime?
+  createdAt        DateTime      @default(now())
+  attendanceDay    AttendanceDay @relation(fields: [attendanceDayId], references: [id])
+  @@index([status, createdAt])
+}
+
+// ── Module 5: Tasks ────────────────────────────────────────────
+model TaskTemplate {
+  id                      String     @id @default(cuid())
+  title                   String
+  description             String?
+  recurrence              Recurrence @default(NONE)
+  priority                String     @default("MEDIUM")
+  assignedToDepartmentId  String?
+  createdBy               String
+  isActive                Boolean    @default(true)
+  tasks                   Task[]
+}
+
+model Task {
+  id                     String     @id @default(cuid())
+  templateId             String?
+  scheduledDate          DateTime?  @db.Date
+  title                  String
+  description            String?
+  priority               String     @default("MEDIUM")
+  status                 TaskStatus @default(TODO)
+  dueAt                  DateTime?
+  createdBy              String
+  assignedToEmployeeId   String?
+  assignedToDepartmentId String?
+  submittedAt            DateTime?
+  completedAt            DateTime?
+  createdAt              DateTime   @default(now())
+  template               TaskTemplate? @relation(fields: [templateId], references: [id])
+  comments               TaskComment[]
+  reviews                TaskReview[]
+  @@unique([templateId, scheduledDate])
+  @@index([assignedToEmployeeId, status, dueAt])
+  @@index([status, dueAt])
+}
+
+model TaskComment {
+  id        String   @id @default(cuid())
+  taskId    String
+  authorId  String
+  body      String
+  createdAt DateTime @default(now())
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  @@index([taskId, createdAt])
+}
+
+model TaskReview {
+  id         String   @id @default(cuid())
+  taskId     String
+  reviewerId String
+  decision   String
+  note       String?
+  decidedAt  DateTime @default(now())
+  task       Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+}
+
+// ── Module 6: Leave ────────────────────────────────────────────
+model LeaveType {
+  id             String          @id @default(cuid())
+  name           String          @unique
+  isPaid         Boolean
+  annualQuota    Int
+  carryForwardMax Int            @default(0)
+  balances       LeaveBalance[]
+  requests       LeaveRequest[]
+}
+
+model LeaveBalance {
+  id          String    @id @default(cuid())
+  employeeId  String
+  leaveTypeId String
+  year        Int
+  opening     Int
+  used        Int       @default(0)
+  leaveType   LeaveType @relation(fields: [leaveTypeId], references: [id])
+  @@unique([employeeId, leaveTypeId, year])
+}
+
+model LeaveRequest {
+  id                String      @id @default(cuid())
+  employeeId        String
+  leaveTypeId       String
+  fromDate          DateTime    @db.Date
+  toDate            DateTime    @db.Date
+  days              Decimal     @db.Decimal(5, 1)
+  reason            String
+  status            LeaveStatus @default(PENDING)
+  managerApprovedBy String?
+  hrApprovedBy      String?
+  createdAt         DateTime    @default(now())
+  employee          Employee    @relation(fields: [employeeId], references: [id])
+  leaveType         LeaveType   @relation(fields: [leaveTypeId], references: [id])
+  @@index([employeeId, status])
+  @@index([status, fromDate])
+}
+
+// ── Module 7: Payroll ──────────────────────────────────────────
+model SalaryStructure {
+  id            String    @id @default(cuid())
+  employeeId    String
+  effectiveFrom DateTime  @db.Date
+  effectiveTo   DateTime? @db.Date
+  basic         Decimal   @db.Decimal(12, 2)
+  hra           Decimal   @db.Decimal(12, 2)
+  allowances    Decimal   @db.Decimal(12, 2)
+  incentiveRateJson Json?
+  approvedBy    String
+  createdAt     DateTime  @default(now())
+  employee      Employee  @relation(fields: [employeeId], references: [id])
+  @@index([employeeId, effectiveFrom])
+}
+
+model StatutoryRule {
+  id            String    @id @default(cuid())
+  code          String
+  version       Int
+  effectiveFrom DateTime  @db.Date
+  effectiveTo   DateTime? @db.Date
+  configJson    Json
+  approvedBy    String
+  createdAt     DateTime  @default(now())
+  @@unique([code, version])
+  @@index([code, effectiveFrom])
+}
+
+model PayrollRun {
+  id              String        @id @default(cuid())
+  periodMonth     String // YYYY-MM
+  status          PayrollStatus @default(DRAFT)
+  generatedBy     String?
+  verifiedBy      String?
+  hrApprovedBy    String?
+  ownerApprovedBy String?
+  lockedAt        DateTime?
+  totalAmount     Decimal       @default(0) @db.Decimal(14, 2)
+  createdAt       DateTime      @default(now())
+  items           PayrollItem[]
+  @@unique([periodMonth])
+}
+
+model PayrollItem {
+  id                 String     @id @default(cuid())
+  payrollRunId       String
+  employeeId         String
+  salarySnapshotJson Json
+  basic              Decimal    @db.Decimal(12, 2)
+  hra                Decimal    @db.Decimal(12, 2)
+  allowances         Decimal    @db.Decimal(12, 2)
+  incentives         Decimal    @db.Decimal(12, 2)
+  overtime           Decimal    @db.Decimal(12, 2)
+  deductions         Decimal    @db.Decimal(12, 2)
+  advances           Decimal    @db.Decimal(12, 2)
+  unpaidLeave        Decimal    @db.Decimal(12, 2)
+  statutory          Decimal    @db.Decimal(12, 2)
+  netPay             Decimal    @db.Decimal(12, 2)
+  payrollRun         PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  employee           Employee   @relation(fields: [employeeId], references: [id])
+  @@unique([payrollRunId, employeeId])
+  @@index([employeeId, payrollRunId])
+}
+
+model SalaryAdvance {
+  id          String   @id @default(cuid())
+  employeeId  String
+  amount      Decimal  @db.Decimal(12, 2)
+  reason      String
+  approvedBy  String
+  createdAt   DateTime @default(now())
+  employee    Employee @relation(fields: [employeeId], references: [id])
+  @@index([employeeId, createdAt])
+}
+
+// ── Modules 8, 9 & 10: Notifications, Reports, Audit & System ──
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  title     String
+  body      String // never include salary/PII in previews
+  kind      String
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+  @@index([userId, readAt])
+}
+
+model NotificationPreference {
+  userId        String  @id
+  emailEnabled  Boolean @default(true)
+  inAppEnabled  Boolean @default(true)
+}
+
+model DeliveryLog {
+  id          String   @id @default(cuid())
+  eventId     String
+  channel     String
+  status      String
+  error       String?
+  attemptedAt DateTime @default(now())
+  @@unique([eventId, channel])
+}
+
+model ReportExport {
+  id          String    @id @default(cuid())
+  requestedBy String
+  kind        String
+  format      String
+  s3Key       String?
+  status      String    @default("QUEUED")
+  expiresAt   DateTime?
+  createdAt   DateTime  @default(now())
+  @@index([requestedBy, createdAt])
+}
+
+model AuditLog {
+  id          BigInt   @id @default(autoincrement())
+  actorUserId String?
+  actorRole   String
+  action      String
+  entityType  String
+  entityId    String?
+  beforeJson  Json?
+  afterJson   Json?
+  ipAddress   String?
+  userAgent   String?
+  requestId   String?
+  createdAt   DateTime @default(now())
+  @@index([createdAt, actorUserId])
+  @@index([entityType, entityId])
+}
+
+model IdempotencyKey {
+  key          String   @id
+  route        String
+  responseHash String
+  createdAt    DateTime @default(now())
+}

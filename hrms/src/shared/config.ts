@@ -1,0 +1,65 @@
+import 'dotenv/config';
+import { z } from 'zod';
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().positive().default(4100),
+  WEB_ORIGIN: z.string().url().default('http://localhost:3100'),
+  API_ORIGIN: z.string().url().default('http://localhost:4100'),
+  PUBLIC_BASE_URL: z.string().url().default('http://localhost:4100'),
+  TRUST_PROXY: z.coerce.number().int().min(0).max(5).default(0),
+  INTERNAL_METRICS_TOKEN: z.string().default(''),
+  DATABASE_URL: z.string().min(1).default('postgresql://hrms_app:dev@127.0.0.1:5432/swift_hrms?schema=public'),
+  REDIS_URL: z.string().min(1).default('redis://127.0.0.1:6379'),
+  FIELD_ENCRYPTION_KEY: z.string().default(''),
+  SESSION_COOKIE_NAME: z.string().default('swift_hrms_session'),
+  SESSION_IDLE_MINUTES: z.coerce.number().int().positive().default(60),
+  SESSION_ABSOLUTE_MINUTES: z.coerce.number().int().positive().default(720),
+  BRIDGE_ISSUER: z.string().url().default('http://localhost:5173'),
+  BRIDGE_AUDIENCE: z.string().default('swift-workforce'),
+  BRIDGE_PUBLIC_KEY_PEM: z.string().default(''),
+  BRIDGE_ALLOWED_ORIGINS: z.string().default('http://localhost:5173,https://swiftinstruments.co.in'),
+  HRMS_JWT_PRIVATE_KEY_PEM: z.string().default(''),
+  HRMS_JWT_PUBLIC_KEY_PEM: z.string().default(''),
+  S3_ENDPOINT: z.string().default(''),
+  S3_REGION: z.string().default('ap-south-1'),
+  S3_BUCKET: z.string().default(''),
+  S3_ACCESS_KEY_ID: z.string().default(''),
+  S3_SECRET_ACCESS_KEY: z.string().default(''),
+  S3_FORCE_PATH_STYLE: z.enum(['true', 'false']).default('true'),
+  MAIL_FROM: z.string().default('Swift Workforce <no-reply@swiftinstruments.co.in>'),
+  SMTP_HOST: z.string().default(''),
+  SMTP_PORT: z.coerce.number().int().positive().default(587),
+  SMTP_USER: z.string().default(''),
+  SMTP_PASS: z.string().default(''),
+});
+
+const parsed = envSchema.safeParse(process.env);
+if (!parsed.success) {
+  // eslint-disable-next-line no-console
+  console.error('Invalid HRMS environment:', parsed.error.flatten().fieldErrors);
+  process.exit(1);
+}
+
+export const env = parsed.data;
+export const isProd = env.NODE_ENV === 'production';
+
+if (isProd) {
+  const missing: string[] = [];
+  if (!env.FIELD_ENCRYPTION_KEY) missing.push('FIELD_ENCRYPTION_KEY');
+  if (!env.BRIDGE_PUBLIC_KEY_PEM) missing.push('BRIDGE_PUBLIC_KEY_PEM');
+  if (!env.INTERNAL_METRICS_TOKEN) missing.push('INTERNAL_METRICS_TOKEN');
+  if (env.DATABASE_URL.includes('127.0.0.1') || env.DATABASE_URL.includes('localhost')) {
+    missing.push('DATABASE_URL (must point to private production Postgres)');
+  }
+  if (missing.length) {
+    // eslint-disable-next-line no-console
+    console.error('Refusing to start production HRMS without:', missing.join(', '));
+    process.exit(1);
+  }
+}
+
+export const corsOrigins = env.BRIDGE_ALLOWED_ORIGINS.split(',')
+  .map((o) => o.trim())
+  .concat(env.WEB_ORIGIN)
+  .filter(Boolean);

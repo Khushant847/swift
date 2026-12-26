@@ -1,0 +1,60 @@
+# Local/staging foundation stack. Production uses managed Postgres/Redis with private networking.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: swift_hrms
+      POSTGRES_USER: hrms_app
+      POSTGRES_PASSWORD: ${HRMS_DB_PASSWORD:?set HRMS_DB_PASSWORD in .env}
+    volumes:
+      - hrms_pgdata:/var/lib/postgresql/data
+    # No published host port: reachable only on the private compose network.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hrms_app -d swift_hrms"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${HRMS_REDIS_PASSWORD:?set HRMS_REDIS_PASSWORD}"]
+    # No published host port.
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${HRMS_REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: { context: ., dockerfile: Dockerfile.api }
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://hrms_app:${HRMS_DB_PASSWORD}@postgres:5432/swift_hrms?schema=public
+      REDIS_URL: redis://:${HRMS_REDIS_PASSWORD}@redis:6379
+      HRMS_API_INTERNAL: http://api:4100
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    ports: ["127.0.0.1:4100:4100"]
+
+  web:
+    build: { context: ., dockerfile: Dockerfile.web }
+    environment:
+      HRMS_API_INTERNAL: http://api:4100
+    depends_on: [api]
+    ports: ["127.0.0.1:3100:3100"]
+
+  workers:
+    build: { context: ., dockerfile: Dockerfile.workers }
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://hrms_app:${HRMS_DB_PASSWORD}@postgres:5432/swift_hrms?schema=public
+      REDIS_URL: redis://:${HRMS_REDIS_PASSWORD}@redis:6379
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    deploy:
+      restart_policy: { condition: on-failure }
+
+volumes:
+  hrms_pgdata:

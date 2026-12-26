@@ -2,6 +2,9 @@ import type { Job } from 'bullmq';
 import { getPrisma } from '../shared/prisma.js';
 import { enqueueIdempotent, type QueueName } from '../shared/queues.js';
 import { logger } from '../shared/logger.js';
+import { finalizeAttendanceDay, syncDevicePunches } from '../shared/biometric/service.js';
+import { detectMissingPunches } from '../shared/attendance/service.js';
+import { assertDateKey } from '../shared/time.js';
 
 export interface WorkerJobData {
   idempotencyKey: string;
@@ -15,15 +18,30 @@ export interface WorkerJobData {
  */
 export const jobHandlers: Record<QueueName, (job: Job<WorkerJobData>) => Promise<void>> = {
   'biometric-sync': async (job) => {
-    // Phase 5: ZKTecoAdapter pulls raw punches → BiometricRawEvent (unique deviceId+rawHash)
-    logger.info({ jobId: job.id, queue: job.queueName }, 'Biometric sync job received');
+    const deviceId = job.data.payload?.deviceId;
+    if (typeof deviceId !== 'string' || !deviceId) {
+      throw new Error('biometric-sync requires payload.deviceId');
+    }
+    const result = await syncDevicePunches(deviceId);
+    logger.info({ jobId: job.id, queue: job.queueName, ...result }, 'Biometric sync job completed');
   },
   'attendance-finalize': async (job) => {
-    // Phase 5: recompute AttendanceDay for (employeeId, workDate) in a transaction
-    logger.info({ jobId: job.id, queue: job.queueName }, 'Attendance finalize job received');
+    const { employeeId, dateKey } = job.data.payload ?? {};
+    if (typeof employeeId !== 'string' || typeof dateKey !== 'string') {
+      throw new Error('attendance-finalize requires payload.employeeId and payload.dateKey');
+    }
+    assertDateKey(dateKey);
+    await finalizeAttendanceDay(employeeId, dateKey);
+    logger.info({ jobId: job.id, queue: job.queueName, employeeId, dateKey }, 'Attendance finalize job completed');
   },
   'missing-punch-detect': async (job) => {
-    logger.info({ jobId: job.id, queue: job.queueName }, 'Missing punch detection job received');
+    const dateKey = job.data.payload?.dateKey;
+    if (typeof dateKey !== 'string') {
+      throw new Error('missing-punch-detect requires payload.dateKey');
+    }
+    assertDateKey(dateKey);
+    const count = await detectMissingPunches(dateKey);
+    logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Missing punch detection completed');
   },
   'recurring-task-generate': async (job) => {
     // Phase 6: upsert Task by unique (templateId, scheduledDate)

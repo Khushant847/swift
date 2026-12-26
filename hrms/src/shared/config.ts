@@ -29,6 +29,7 @@ const envSchema = z.object({
   S3_ACCESS_KEY_ID: z.string().default(''),
   S3_SECRET_ACCESS_KEY: z.string().default(''),
   S3_FORCE_PATH_STYLE: z.enum(['true', 'false']).default('true'),
+  HRMS_BIOMETRIC_ADAPTER: z.string().default('none'),
   MAIL_FROM: z.string().default('Swift Workforce <no-reply@swiftinstruments.co.in>'),
   SMTP_HOST: z.string().default(''),
   SMTP_PORT: z.coerce.number().int().positive().default(587),

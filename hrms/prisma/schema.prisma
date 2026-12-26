@@ -173,6 +173,7 @@ model Designation {
 model Employee {
   id                  String           @id @default(cuid())
   employeeCode        String           @unique
+  deviceUserId        String?          @unique // ZKTeco/device user ID mapping; no biometric templates
   userId              String?          @unique
   fullName            String
   email               String           @unique

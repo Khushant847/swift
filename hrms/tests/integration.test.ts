@@ -12,6 +12,9 @@ import { env } from '../src/shared/config.js';
 import { getPrisma } from '../src/shared/prisma.js';
 import { getRedis } from '../src/shared/redis.js';
 import { hashPassword } from '../src/shared/crypto.js';
+import { registerBiometricAdapter } from '../src/shared/biometric/adapter.js';
+import { finalizeAttendanceDay, syncDevicePunches } from '../src/shared/biometric/service.js';
+import { istDateAsUtcDate, istDateStartUtc, parseHm } from '../src/shared/time.js';
 
 const execFileAsync = promisify(execFile);
 const RUN = process.env.RUN_INTEGRATION === '1';
@@ -65,6 +68,11 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
   const createdEmployeeIds: string[] = [];
   const createdDeptIds: string[] = [];
   const createdDesignationIds: string[] = [];
+  const createdDeviceIds: string[] = [];
+  const createdShiftIds: string[] = [];
+  const createdHolidayIds: string[] = [];
+  let managerClient: Client | null = null;
+  let outsideEmployeeId = '';
 
   try {
     await t.test('health/live and health/ready verify DB and Redis', async () => {
@@ -209,6 +217,7 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       createdUserIds.push(mgr.id);
 
       const client = makeClient(base);
+      managerClient = client;
       const login = await client.request('POST', '/api/v1/auth/login', { email: mgrEmail, password: `Mgr#${unique}#2026!Secure` });
       assert.equal(login.status, 200);
 
@@ -223,6 +232,7 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       }, { 'Idempotency-Key': `outside-${unique}` });
       assert.equal(outside.status, 201);
       const outsideId = outside.json.data.id;
+      outsideEmployeeId = outsideId;
       createdEmployeeIds.push(outsideId);
 
       const history = await client.request('GET', `/api/v1/employees/${outsideId}/history`);
@@ -305,8 +315,119 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
         env.BRIDGE_REQUIRED_PATH_PREFIX = origPrefix;
       }
     });
+
+    const dayKey = '2026-12-21'; // Monday IST
+    const deviceUserId = `ZK-${unique}`;
+    let deviceId = '';
+
+    await t.test('Phase 5: shifts, holidays, devices and queue-only sync trigger', async () => {
+      const shift = await owner.request('POST', '/api/v1/attendance/shifts', {
+        name: `General-${unique}`, startTime: '09:00', endTime: '18:00',
+        graceMinutes: 15, breakMinutes: 60, weeklyOffDays: [0], effectiveFrom: '2026-01-01',
+      }, { 'Idempotency-Key': `shift-${unique}` });
+      assert.equal(shift.status, 201, JSON.stringify(shift.json));
+      createdShiftIds.push(shift.json.data.id);
+
+      const holiday = await owner.request('POST', '/api/v1/attendance/holidays', {
+        name: `Holiday-${unique}`, date: '2026-12-25', isPaid: true,
+      }, { 'Idempotency-Key': `holiday-${unique}` });
+      assert.equal(holiday.status, 201, JSON.stringify(holiday.json));
+      createdHolidayIds.push(holiday.json.data.id);
+
+      const device = await owner.request('POST', '/api/v1/attendance/devices', {
+        name: `Device-${unique}`, model: 'synthetic-test', firmware: '1.0',
+      }, { 'Idempotency-Key': `device-${unique}` });
+      assert.equal(device.status, 201, JSON.stringify(device.json));
+      deviceId = device.json.data.id;
+      createdDeviceIds.push(deviceId);
+
+      const sync = await owner.request('POST', `/api/v1/attendance/devices/${deviceId}/sync`, {}, { 'Idempotency-Key': `sync-${unique}` });
+      assert.equal(sync.status, 202, JSON.stringify(sync.json));
+      assert.equal(sync.json.data.queued, true);
+
+      await prisma.employee.update({ where: { id: employeeId }, data: { deviceUserId } });
+    });
+
+    await t.test('Phase 5: synthetic adapter raw punch dedupe, day finalization and correction protection', async () => {
+      const nine = new Date(istDateStartUtc(dayKey).getTime() + parseHm('09:00') * 60_000);
+      const six = new Date(istDateStartUtc(dayKey).getTime() + parseHm('18:00') * 60_000);
+      const origAdapter = env.HRMS_BIOMETRIC_ADAPTER;
+      env.HRMS_BIOMETRIC_ADAPTER = 'synthetic-test';
+      registerBiometricAdapter('synthetic-test', () => ({
+        model: 'synthetic-test',
+        fetchPunches: async () => [
+          { deviceUserId, punchTsUtc: nine, punchType: 'IN', rawHash: 'ignored' },
+          { deviceUserId, punchTsUtc: six, punchType: 'OUT', rawHash: 'ignored' },
+        ],
+        close: async () => {},
+      }));
+      try {
+        const first = await syncDevicePunches(deviceId);
+        assert.equal(first.received, 2);
+        assert.equal(first.inserted, 2);
+        const second = await syncDevicePunches(deviceId);
+        assert.equal(second.inserted, 0, 'duplicate raw punches must be ignored');
+      } finally {
+        env.HRMS_BIOMETRIC_ADAPTER = origAdapter;
+      }
+
+      const finalized = await finalizeAttendanceDay(employeeId, dayKey);
+      assert(finalized);
+      assert.equal(finalized.status, 'PRESENT');
+      assert.equal(finalized.workedMinutes, 480);
+      assert.equal(finalized.source, 'biometric');
+
+      const days = await owner.request('GET', `/api/v1/attendance/days?from=${dayKey}&to=${dayKey}&employeeId=${employeeId}`);
+      assert.equal(days.status, 200);
+      assert(days.json.data.some((d: any) => d.status === 'PRESENT' && d.workedMinutes === 480));
+
+      // Manager cannot read outside-department attendance.
+      assert(managerClient);
+      const idor = await managerClient.request('GET', `/api/v1/attendance/days?employeeId=${outsideEmployeeId}`);
+      assert.equal(idor.status, 404);
+      const scoped = await managerClient.request('GET', '/api/v1/attendance/days');
+      assert.equal(scoped.status, 200);
+      assert(!scoped.json.data.some((d: any) => d.employeeId === outsideEmployeeId));
+
+      const requested = await managerClient.request('POST', '/api/v1/attendance/corrections', {
+        employeeId, dateKey: dayKey, reason: `Device missed check-out ${unique}`,
+        proposed: { status: 'HALF_DAY', workedMinutes: 240, overtimeMinutes: 0 },
+      }, { 'Idempotency-Key': `corr-req-${unique}` });
+      assert.equal(requested.status, 201, JSON.stringify(requested.json));
+      assert.equal(requested.json.data.status, 'PENDING');
+
+      const decided = await owner.request('POST', `/api/v1/attendance/corrections/${requested.json.data.id}/decision`,
+        { decision: 'APPROVED' }, { 'Idempotency-Key': `corr-dec-${unique}` });
+      assert.equal(decided.status, 200, JSON.stringify(decided.json));
+
+      const corrected = await prisma.attendanceDay.findUniqueOrThrow({
+        where: { employeeId_workDate: { employeeId, workDate: istDateAsUtcDate(dayKey) } },
+      });
+      assert.equal(corrected.status, 'HALF_DAY');
+      assert.equal(corrected.isCorrected, true);
+
+      // Later raw device re-finalization must not overwrite an HR-approved correction.
+      const afterRawSync = await finalizeAttendanceDay(employeeId, dayKey);
+      assert.equal(afterRawSync?.status, 'HALF_DAY');
+      assert.equal(afterRawSync?.isCorrected, true);
+
+      const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
+      assert.equal(audit.status, 200);
+      assert(audit.json.data.some((a: any) => a.action === 'attendance_correction_approved'));
+      assert(audit.json.data.some((a: any) => a.action === 'attendance_finalized'));
+    });
   } finally {
     // Remove only rows created by this test; audit logs remain append-only.
+    const daysToDelete = await prisma.attendanceDay.findMany({
+      where: { employeeId: { in: createdEmployeeIds } }, select: { id: true },
+    });
+    await prisma.attendanceCorrection.deleteMany({ where: { attendanceDayId: { in: daysToDelete.map((d) => d.id) } } });
+    await prisma.attendanceDay.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });
+    await prisma.biometricRawEvent.deleteMany({ where: { deviceId: { in: createdDeviceIds } } });
+    await prisma.deviceSyncRun.deleteMany({ where: { deviceId: { in: createdDeviceIds } } });
+    await prisma.device.deleteMany({ where: { id: { in: createdDeviceIds } } });
+    await prisma.shift.deleteMany({ where: { id: { in: createdShiftIds } } });
+    await prisma.holiday.deleteMany({ where: { id: { in: createdHolidayIds } } });
     await prisma.employee.deleteMany({ where: { id: { in: createdEmployeeIds } } });
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
     await prisma.designation.deleteMany({ where: { id: { in: createdDesignationIds } } });

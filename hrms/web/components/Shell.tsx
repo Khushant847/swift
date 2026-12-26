@@ -9,7 +9,7 @@ import { useAuth } from '@/lib/auth';
 const MODULES = [
   { label: 'Dashboard', href: '/dashboard', enabled: true },
   { label: 'Employees', href: '/employees', enabled: true },
-  { label: 'Attendance', href: '#', enabled: false },
+  { label: 'Attendance', href: '/attendance', enabled: true },
   { label: 'Tasks', href: '#', enabled: false },
   { label: 'Leave', href: '#', enabled: false },
   { label: 'Payroll', href: '#', enabled: false },

@@ -10,7 +10,8 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | 2 | Architecture & security design | Complete — documents below |
 | 3 | Independent foundation + `/workforce` path routing (Option A) | Complete (local verification; no HRMS prod deploy) |
 | 4 | Foundation modules: auth hardening, Owner bootstrap, MFA gate, Organization + Employee CRUD, history, private S3 docs, Admin grants/audit | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
-| 5–11 | Attendance/biometric → Prod rollout | In progress after Phase 4 approval + missing inputs |
+| 5 | Attendance (IST policy, shifts/holidays, corrections) + isolated biometric adapter interface | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
+| 6–11 | Tasks/leave → payroll → reports → prod rollout | Pending Phase 5 approval + missing inputs |
 
 ## Phase 2 documents
 
@@ -24,7 +25,7 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 - **Option A routing (approved):** HRMS is served at `swiftinstruments.co.in/workforce` through a conditional same-origin rewrite to the independent HRMS deployment; cookies are scoped to `Path=/workforce` and SSO callbacks locked to `/workforce/`. See [`phase3-workforce-routing.md`](./phase3-workforce-routing.md).
 - **SSO bridge instead of native OIDC:** existing admin has custom HS256 JWT auth and a static sidebar with no plugin architecture. We will not rewrite public admin auth. A short-lived asymmetric-signed, single-use server-side bridge provides equivalent security guarantees now, with a documented path to OIDC Authorization Code + PKCE later.
 - **Modular monolith + separate workers:** appropriate for 30–100 employees; no microservices sprawl.
-- **ZKTeco adapter interface only in Phase 5:** exact device model/firmware is still unconfirmed; no protocol/SDK is assumed.
+- **ZKTeco adapter interface only in Phase 5 (implemented):** exact device model/firmware is still unconfirmed; default adapter is `none` (fail-closed), and no vendor protocol/SDK is assumed. A vendor adapter can be registered in the isolated worker once model/firmware/connectivity are confirmed.
 
 ## Phase 2 — 7-point report
 

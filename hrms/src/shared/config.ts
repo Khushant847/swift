@@ -1,6 +1,13 @@
 import 'dotenv/config';
 import { z } from 'zod';
 
+/** Accept PEM keys pasted as single-line env values with literal `\n` escapes as well as real newlines. */
+export function normalizePem(value: string): string {
+  return value.replace(/\\n/g, '\n').trim();
+}
+
+const pemString = (defaultValue = '') => z.string().default(defaultValue).transform(normalizePem);
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4100),
@@ -18,11 +25,11 @@ const envSchema = z.object({
   SESSION_ABSOLUTE_MINUTES: z.coerce.number().int().positive().default(720),
   BRIDGE_ISSUER: z.string().url().default('http://localhost:5173'),
   BRIDGE_AUDIENCE: z.string().default('swift-workforce'),
-  BRIDGE_PUBLIC_KEY_PEM: z.string().default(''),
+  BRIDGE_PUBLIC_KEY_PEM: pemString(),
   BRIDGE_ALLOWED_ORIGINS: z.string().default('http://localhost:5173,https://swiftinstruments.co.in'),
   BRIDGE_REQUIRED_PATH_PREFIX: z.string().default(''),
-  HRMS_JWT_PRIVATE_KEY_PEM: z.string().default(''),
-  HRMS_JWT_PUBLIC_KEY_PEM: z.string().default(''),
+  HRMS_JWT_PRIVATE_KEY_PEM: pemString(),
+  HRMS_JWT_PUBLIC_KEY_PEM: pemString(),
   S3_ENDPOINT: z.string().default(''),
   S3_REGION: z.string().default('ap-south-1'),
   S3_BUCKET: z.string().default(''),

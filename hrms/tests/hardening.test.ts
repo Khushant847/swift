@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeRequestId } from '../src/api/middleware/security.js';
-import { isValidFieldEncryptionKey } from '../src/shared/config.js';
+import { isValidFieldEncryptionKey, normalizePem } from '../src/shared/config.js';
 // @ts-expect-error plain ESM script without type declarations
 import { summarize, percentile } from '../scripts/load-smoke.mjs';
 
@@ -32,6 +32,14 @@ test('production field encryption key guard requires a 32-byte base64 key', () =
   assert.equal(isValidFieldEncryptionKey('A'.repeat(44)), false); // not valid 44-char base64 padding form
   const configSource = readFileSync(join(root, 'src/shared/config.ts'), 'utf8');
   assert.match(configSource, /if \(!isValidFieldEncryptionKey\(env\.FIELD_ENCRYPTION_KEY\)\)/);
+});
+
+test('PEM env values accept one-line escaped newlines from the keypair generator', () => {
+  assert.equal(normalizePem('-----BEGIN PUBLIC KEY-----\\nABC\\n-----END PUBLIC KEY-----'), '-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----');
+  assert.equal(normalizePem('  -----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----\n'), '-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----');
+  assert.equal(normalizePem(''), '');
+  const configSource = readFileSync(join(root, 'src/shared/config.ts'), 'utf8');
+  assert.match(configSource, /BRIDGE_PUBLIC_KEY_PEM:\s*pemString\(\)/);
 });
 
 test('workers register an error listener so Redis/connection errors cannot crash the daemon', () => {

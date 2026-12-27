@@ -30,6 +30,9 @@ export class ApiError extends Error {
   static badGateway(msg = 'Upstream service error') {
     return new ApiError(502, msg);
   }
+  static serviceUnavailable(msg = 'Service unavailable') {
+    return new ApiError(503, msg);
+  }
 }
 
 export const asyncHandler =

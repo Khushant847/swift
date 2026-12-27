@@ -5,6 +5,7 @@ import { catalogRouter } from './admin/catalog.routes';
 import { contentRouter } from './admin/content.routes';
 import { crmRouter } from './admin/crm.routes';
 import { systemRouter } from './admin/system.routes';
+import { workforceBridgeRouter } from './admin/workforceBridge';
 import { requireAuth } from '../middleware/auth';
 import { originGuard } from '../middleware/security';
 
@@ -17,6 +18,7 @@ adminRouter.use(catalogRouter);
 adminRouter.use(contentRouter);
 adminRouter.use(crmRouter);
 adminRouter.use(systemRouter);
+adminRouter.use(workforceBridgeRouter);
 
 const v1 = Router();
 v1.use(publicRouter);

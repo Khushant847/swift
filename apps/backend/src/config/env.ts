@@ -59,6 +59,14 @@ const envSchema = z.object({
   GOOGLE_PLACES_API_KEY: z.string().optional().default(''),
   GOOGLE_PLACE_ID: z.string().optional().default(''),
   CAPTCHA_SECRET: z.string().optional().default(''),
+
+  // Phase 9 — isolated asymmetric SSO bridge to the independent HRMS.
+  // Dedicated RS256 keypair; NEVER reuse JWT_SECRET. Disabled by default so a
+  // website deploy cannot advertise a dead /workforce entry point.
+  HRMS_BRIDGE_ENABLED: bool(false),
+  HRMS_BRIDGE_PRIVATE_KEY_PEM: z.string().optional().default(''),
+  // Must match BRIDGE_ISSUER on the HRMS deployment; defaults to PUBLIC_BASE_URL.
+  HRMS_BRIDGE_ISSUER: z.string().optional().default(''),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -78,6 +86,13 @@ if (
   console.error(
     '❌ JWT_SECRET must be set to a strong value (>= 32 chars) when NODE_ENV=production.',
   );
+  process.exit(1);
+}
+
+// Fail closed if the bridge is explicitly enabled without a usable RS256 key.
+if (parsed.data.HRMS_BRIDGE_ENABLED && !parsed.data.HRMS_BRIDGE_PRIVATE_KEY_PEM.replace(/\\n/g, '\n').includes('PRIVATE KEY')) {
+  // eslint-disable-next-line no-console
+  console.error('❌ HRMS_BRIDGE_ENABLED requires HRMS_BRIDGE_PRIVATE_KEY_PEM (RS256 private key PEM).');
   process.exit(1);
 }
 

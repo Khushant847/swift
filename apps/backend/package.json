@@ -9,6 +9,7 @@
     "build": "node scripts/prisma-generate.mjs && tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsx --test tests/*.test.ts",
     "postinstall": "node scripts/prisma-generate.mjs",
     "db:generate": "prisma generate",
     "db:generate:prod": "node scripts/prisma-generate.mjs postgres",

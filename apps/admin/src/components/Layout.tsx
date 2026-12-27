@@ -20,18 +20,20 @@ import {
   ScrollText,
   Settings,
   ShieldCheck,
+  Briefcase,
 } from 'lucide-react';
 import { NotificationsMenu } from './NotificationsMenu';
 import { useAuth } from '../lib/auth';
 import { cn, initials } from '../lib/utils';
 import { useQuery } from '@tanstack/react-query';
-import { api, mediaSrc } from '../lib/api';
+import { api, ApiError, mediaSrc } from '../lib/api';
 
 interface NavItem {
   to: string;
   label: string;
   icon: typeof LayoutDashboard;
   superOnly?: boolean;
+  bridge?: boolean;
 }
 
 const GROUPS: { title: string; items: NavItem[] }[] = [
@@ -73,13 +75,47 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
     queryKey: ['company-info'],
     queryFn: () => api.get<Record<string, string>>('/admin/company-info'),
   });
+  // Single lightweight capability probe: the one "Swift Workforce" menu item
+  // appears only for super_admin when the HRMS bridge is configured server-side.
+  const { data: bridgeStatus } = useQuery({
+    queryKey: ['workforce-bridge-status'],
+    queryFn: () => api.get<{ enabled: boolean }>('/admin/workforce/bridge/status'),
+    staleTime: 60_000,
+    retry: false,
+  });
   const [logoFailed, setLogoFailed] = useState(false);
+  const [bridgeBusy, setBridgeBusy] = useState(false);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
   const logo = company?.logo_url || company?.logo;
   const companyName = company?.company_name || 'Swift Instruments';
 
   // A newly uploaded logo is a different URL; clear the previous failure so
   // the sidebar picks it up without a full page reload.
   useEffect(() => setLogoFailed(false), [logo]);
+
+  async function openWorkforce() {
+    setBridgeError(null);
+    setBridgeBusy(true);
+    try {
+      const { redirectUrl } = await api.post<{ redirectUrl: string }>('/admin/workforce/bridge', {});
+      // Top-level navigation: bridge token leaves the SPA and is exchanged by HRMS.
+      window.location.assign(redirectUrl);
+    } catch (err) {
+      setBridgeError(err instanceof ApiError ? err.message : 'Unable to open Swift Workforce.');
+      setBridgeBusy(false);
+    }
+  }
+
+  const canBridge = admin?.role === 'super_admin' && bridgeStatus?.enabled === true;
+  const groups = canBridge
+    ? [
+        ...GROUPS,
+        {
+          title: 'Workforce',
+          items: [{ to: '/workforce', label: 'Swift Workforce', icon: Briefcase, bridge: true }],
+        },
+      ]
+    : GROUPS;
 
   return (
     <div className="flex h-full flex-col">
@@ -104,34 +140,53 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
         </div>
       </div>
       <nav className="flex-1 space-y-6 overflow-y-auto px-3 py-5">
-        {GROUPS.map((group) => {
+        {groups.map((group) => {
           const items = group.items.filter((i) => !i.superOnly || admin?.role === 'super_admin');
           if (!items.length) return null;
           return (
             <div key={group.title}>
               <p className="mb-2 px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">{group.title}</p>
               <div className="space-y-0.5">
-                {items.map((item) => (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    end={item.to === '/'}
-                    onClick={onNavigate}
-                    className={({ isActive }) =>
-                      cn(
-                        'flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition',
-                        isActive ? 'bg-brand-600 text-white shadow' : 'text-slate-300 hover:bg-white/5 hover:text-white',
-                      )
-                    }
-                  >
-                    <item.icon className="h-4 w-4" />
-                    {item.label}
-                  </NavLink>
-                ))}
+                {items.map((item) =>
+                  item.bridge ? (
+                    <button
+                      key={item.to}
+                      type="button"
+                      disabled={bridgeBusy}
+                      onClick={() => {
+                        onNavigate?.();
+                        void openWorkforce();
+                      }}
+                      className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-300 transition hover:bg-white/5 hover:text-white disabled:opacity-60"
+                    >
+                      <item.icon className="h-4 w-4" />
+                      {bridgeBusy ? 'Opening…' : item.label}
+                    </button>
+                  ) : (
+                    <NavLink
+                      key={item.to}
+                      to={item.to}
+                      end={item.to === '/'}
+                      onClick={onNavigate}
+                      className={({ isActive }) =>
+                        cn(
+                          'flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition',
+                          isActive ? 'bg-brand-600 text-white shadow' : 'text-slate-300 hover:bg-white/5 hover:text-white',
+                        )
+                      }
+                    >
+                      <item.icon className="h-4 w-4" />
+                      {item.label}
+                    </NavLink>
+                  ),
+                )}
               </div>
             </div>
           );
         })}
+        {bridgeError ? (
+          <p role="alert" className="px-3 pt-2 text-xs text-red-300">{bridgeError}</p>
+        ) : null}
       </nav>
       <div className="border-t border-white/10 p-3">
         <div className="flex items-center gap-3 rounded-lg bg-white/5 px-3 py-2.5">

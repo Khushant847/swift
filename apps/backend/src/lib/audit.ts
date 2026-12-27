@@ -5,7 +5,7 @@ import { logger } from './logger';
 export interface AuditInput {
   adminId?: string | null;
   adminEmail: string;
-  action: 'create' | 'update' | 'delete' | 'login' | 'logout' | 'config' | 'upload' | 'export';
+  action: 'create' | 'update' | 'delete' | 'login' | 'logout' | 'config' | 'upload' | 'export' | 'sso_bridge';
   entity: string;
   entityId?: string | null;
   details?: unknown;

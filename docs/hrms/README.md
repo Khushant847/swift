@@ -14,7 +14,8 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | 6 | Tasks (state machine, templates, reminders, overdue) + Leave (two-stage approval, balances, IST working-day count, attendance sync) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 7 | Payroll (versioned Owner-approved statutory rules, Decimal calculation in worker, pro-rata LOP, overtime/task incentives, advance recovery, approvals/lock/reversal, payslip authorization) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 8 | Reports (role-scoped CSV, private S3, ≤300s signed URLs, 10/hour) + Notifications (idempotent in-app/SMTP delivery, preferences, graceful email degradation) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
-| 9–11 | Single admin menu item → prod rollout → post-launch hardening | Pending production inputs |
+| 9 | Single gated "Swift Workforce" admin menu item + isolated asymmetric SSO bridge + HRMS callback page | Complete (local tests; bridge disabled by default, no HRMS prod deploy) |
+| 10–11 | Independent HRMS prod rollout → post-launch hardening | Pending production inputs |
 
 ## Phase 2 documents
 
@@ -45,6 +46,12 @@ Code capacity remains sized for 100 employees; setup, defaults and 2026 statutor
 - `POST /api/v1/reports/exports` only queues a `report-generate` job (idempotent by `Idempotency-Key` and deterministic BullMQ job ID). The worker builds role-scoped CSV from read-only module views, writes to **private S3** (`AES256`, no public-read), and creates a **≤300s signed URL**. Export records expire after 24h; downloads are own-only and audited without salary amounts.
 - Until private S3 is configured, export requests fail closed with `503`. Without SMTP, `notification-deliver` marks the email channel `UNAVAILABLE`/`FAILED` while in-app delivery still succeeds; business transactions are never rolled back.
 - `DeliveryLog(eventId, channel)` uniqueness and `Notification.eventId` uniqueness make retries safe; notification previews are capped and reject salary/PII markers. CSV cells starting with `=`, `+`, `-`, `@`, TAB or CR are escaped against spreadsheet formula injection.
+
+## Phase 9 — operational notes
+
+- See [`phase9-sso-bridge.md`](./phase9-sso-bridge.md) for the exact token contract and activation env vars. The bridge stays disabled (`HRMS_BRIDGE_ENABLED` unset) until the independent HRMS deployment is live, so production never shows a dead menu item.
+- CMS admin gains **one** `Swift Workforce` item (super_admin only), gated by `GET /api/v1/admin/workforce/bridge/status`. `POST /api/v1/admin/workforce/bridge` signs a 45s RS256 token with a dedicated keypair and redirects to `/workforce/auth/bridge`; HRMS validates, claims single-use `jti`, and issues its own `Path=/workforce` session.
+- HRMS `/auth/bridge` uses a StrictMode-safe single-attempt guard and clears `code`/`state` from browser history after exchange.
 
 ## Phase 2 — 7-point report
 

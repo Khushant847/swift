@@ -60,3 +60,11 @@ export const uploadLimiter = makeLimiter({
   message: 'Too many uploads. Please wait a moment and try again.',
   keyPrefix: 'upl',
 });
+
+// Short-lived SSO bridge tokens are minted only for authenticated super admins.
+export const bridgeLimiter = makeLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: 'Too many workforce sign-in requests. Please try again in 15 minutes.',
+  keyPrefix: 'brg',
+});

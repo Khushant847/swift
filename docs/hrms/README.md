@@ -12,7 +12,8 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | 4 | Foundation modules: auth hardening, Owner bootstrap, MFA gate, Organization + Employee CRUD, history, private S3 docs, Admin grants/audit | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 5 | Attendance (IST policy, shifts/holidays, corrections) + isolated biometric adapter interface | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 6 | Tasks (state machine, templates, reminders, overdue) + Leave (two-stage approval, balances, IST working-day count, attendance sync) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
-| 7–11 | Payroll → reports → prod rollout | Pending Phase 7 approval + missing inputs |
+| 7 | Payroll (versioned Owner-approved statutory rules, Decimal calculation in worker, pro-rata LOP, overtime/task incentives, advance recovery, approvals/lock/reversal, payslip authorization) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
+| 8–11 | Reports → notifications → single admin menu item → prod rollout | Pending production inputs |
 
 ## Phase 2 documents
 
@@ -27,6 +28,12 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 - **SSO bridge instead of native OIDC:** existing admin has custom HS256 JWT auth and a static sidebar with no plugin architecture. We will not rewrite public admin auth. A short-lived asymmetric-signed, single-use server-side bridge provides equivalent security guarantees now, with a documented path to OIDC Authorization Code + PKCE later.
 - **Modular monolith + separate workers:** appropriate for 30–100 employees; no microservices sprawl.
 - **ZKTeco adapter interface only in Phase 5 (implemented):** exact device model/firmware is still unconfirmed; default adapter is `none` (fail-closed), and no vendor protocol/SDK is assumed. A vendor adapter can be registered in the isolated worker once model/firmware/connectivity are confirmed.
+
+## Phase 7 — operational notes
+
+- **No statutory rates are hardcoded or guessed.** Payroll processing fails closed until an Owner creates versioned, effective-dated `StatutoryRule` configs (`RATE` or `SLAB`, wage ceiling, employee share, flat amount) via `POST /api/v1/statutory-rules`.
+- HTTP `POST /api/v1/payroll/runs` only creates a `DRAFT` run and enqueues `payroll-process`; the worker computes `PayrollItem` rows in a transaction using Decimal paise rounding, finalized attendance, approved paid leave, overtime, completed-task incentives, and unrecovered `SalaryAdvance` rows (tracked by `recoveredInRunId`).
+- Approval chain: `DRAFT → HR_VERIFIED → HR_APPROVED → OWNER_APPROVED → LOCKED`, or Owner-only `REVERSED` with a ≥10-character audited reason. Managers cannot read any salary data; Employees can read only their own payslips. Audit entries never contain monetary amounts.
 
 ## Phase 2 — 7-point report
 

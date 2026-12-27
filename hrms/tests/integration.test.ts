@@ -18,6 +18,8 @@ import { istDateAsUtcDate, istDateStartUtc, parseHm } from '../src/shared/time.j
 import {
   detectOverdueTasks, generateRecurringTasks, scheduleDueSoonReminders,
 } from '../src/shared/tasks/service.js';
+import { processPayrollRun } from '../src/shared/payroll/service.js';
+import { assertPayrollPeriod, workingDaysInPeriod } from '../src/shared/payroll.js';
 
 const execFileAsync = promisify(execFile);
 const RUN = process.env.RUN_INTEGRATION === '1';
@@ -76,11 +78,19 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
   const createdHolidayIds: string[] = [];
   const createdTemplateIds: string[] = [];
   const createdLeaveTypeIds: string[] = [];
+  const createdRunIds: string[] = [];
+  const createdRuleIds: string[] = [];
   let managerClient: Client | null = null;
+  let empClient: Client | null = null;
   let outsideEmployeeId = '';
   let otherDeptId = '';
 
   try {
+    // Test isolation: clear shared-IP auth limiter counters left by earlier runs.
+    for (const prefix of ['login:*', 'mfa:*', 'bridge:*', 'reset:*']) {
+      const keys = await redis.keys(prefix);
+      if (keys.length) await redis.del(...keys);
+    }
     await t.test('health/live and health/ready verify DB and Redis', async () => {
       const live = await fetch(`${base}/health/live`);
       assert.equal(live.status, 200);
@@ -499,7 +509,7 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       });
       createdUserIds.push(empUser.id);
       await prisma.employee.update({ where: { id: employeeId }, data: { userId: empUser.id } });
-      const empClient = makeClient(base);
+      empClient = makeClient(base);
       assert.equal((await empClient.request('POST', '/api/v1/auth/login', {
         email: empEmail, password: `Emp#${unique}#2026!Secure`,
       })).status, 200);
@@ -549,6 +559,222 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       assert(audit.json.data.some((a: any) => a.action === 'leave_hr_decision'));
       assert(audit.json.data.some((a: any) => a.action === 'leave_cancelled'));
     });
+
+    let phase7RunId = '';
+    let employeePayslipId = '';
+    let outsidePayslipId = '';
+
+    await t.test('Phase 7: fail-closed statutory config, versioned rules, Decimal payroll and advance recovery', async () => {
+      assert(managerClient && empClient);
+      const periodMonth = '2026-12';
+      const period = assertPayrollPeriod(periodMonth);
+      const start = istDateAsUtcDate(period.startKey);
+      const end = istDateAsUtcDate(period.endKey);
+      const workingDays = workingDaysInPeriod({
+        startKey: period.startKey, endKey: period.endKey,
+        weeklyOffDays: [0], holidayKeys: ['2026-12-25'],
+      });
+      assert.equal(workingDays.length, 26);
+
+      // HR prepares run; queue-only trigger, no computation inside HTTP request.
+      const run = await owner.request('POST', '/api/v1/payroll/runs',
+        { periodMonth }, { 'Idempotency-Key': `payroll-run-${unique}` });
+      assert.equal(run.status, 202, JSON.stringify(run.json));
+      assert.equal(run.json.data.queued, true);
+      phase7RunId = run.json.data.id;
+      createdRunIds.push(phase7RunId);
+
+      // Fail closed: no approved statutory rules → processing blocked.
+      await assert.rejects(() => processPayrollRun(phase7RunId), /No approved statutory rules/);
+
+      // Owner creates versioned statutory rules (test-only explicit config; no hardcoded rates).
+      const pf = await owner.request('POST', '/api/v1/statutory-rules', {
+        code: 'TEST_PF', effectiveFrom: '2026-01-01',
+        configJson: { mode: 'RATE', base: 'BASIC', ratePercent: 12, wageCeiling: 15000, employeeSharePercent: 100 },
+      }, { 'Idempotency-Key': `rule-pf-${unique}` });
+      assert.equal(pf.status, 201, JSON.stringify(pf.json));
+      assert.equal(pf.json.data.version, 1);
+      createdRuleIds.push(pf.json.data.id);
+
+      const pt = await owner.request('POST', '/api/v1/statutory-rules', {
+        code: 'TEST_PT', effectiveFrom: '2026-01-01',
+        configJson: {
+          mode: 'SLAB', base: 'GROSS',
+          slabs: [{ upTo: 10000, ratePercent: 0 }, { upTo: null, ratePercent: 1 }],
+          flatAmount: 50,
+        },
+      }, { 'Idempotency-Key': `rule-pt-${unique}` });
+      assert.equal(pt.status, 201, JSON.stringify(pt.json));
+      createdRuleIds.push(pt.json.data.id);
+
+      // Overlapping version for same code is rejected; HR cannot create rules.
+      const overlap = await owner.request('POST', '/api/v1/statutory-rules', {
+        code: 'TEST_PF', effectiveFrom: '2026-06-01',
+        configJson: { mode: 'RATE', base: 'BASIC', ratePercent: 10 },
+      }, { 'Idempotency-Key': `rule-overlap-${unique}` });
+      assert.equal(overlap.status, 409);
+      const hrRule = await managerClient.request('GET', '/api/v1/statutory-rules');
+      assert.equal(hrRule.status, 403);
+
+      // Fail closed: statutory rules exist but salary structures missing.
+      await assert.rejects(() => processPayrollRun(phase7RunId), /Salary structure missing/);
+
+      const structureBody = {
+        effectiveFrom: '2026-01-01', basic: 30000, hra: 6000, allowances: 4000,
+        incentiveRateJson: { perCompletedTask: 250, overtimeMultiplier: 1.5 },
+      };
+      for (const empId of [employeeId, outsideEmployeeId]) {
+        const s = await owner.request('POST', '/api/v1/salary-structures',
+          { ...structureBody, employeeId: empId }, { 'Idempotency-Key': `struct-${empId}-${unique}` });
+        assert.equal(s.status, 201, JSON.stringify(s.json));
+      }
+      const overlapStructure = await owner.request('POST', '/api/v1/salary-structures',
+        { ...structureBody, employeeId }, { 'Idempotency-Key': `struct-overlap-${unique}` });
+      assert.equal(overlapStructure.status, 409);
+
+      // Fail closed: attendance must be finalized for every working day.
+      await assert.rejects(() => processPayrollRun(phase7RunId), /Attendance not finalized/);
+
+      // Reset any earlier-phase attendance rows in this period to deterministic payroll inputs.
+      await prisma.attendanceCorrection.deleteMany({
+        where: { attendanceDay: { employeeId: { in: createdEmployeeIds }, workDate: { gte: start, lte: end } } },
+      });
+      await prisma.attendanceDay.deleteMany({
+        where: { employeeId: { in: createdEmployeeIds }, workDate: { gte: start, lte: end } },
+      });
+      const attendanceRows = [employeeId, outsideEmployeeId].flatMap((empId) =>
+        workingDays.map((dayKey, idx) => ({
+          employeeId: empId,
+          workDate: istDateAsUtcDate(dayKey),
+          status: empId === employeeId && idx === 0 ? 'ABSENT'
+            : empId === employeeId && idx === 1 ? 'HALF_DAY' : 'PRESENT',
+          workedMinutes: empId === employeeId && idx === 0 ? 0
+            : empId === employeeId && idx === 1 ? 240 : 480,
+          overtimeMinutes: empId === employeeId && idx === 1 ? 60 : 0,
+          source: 'manual',
+          finalizedAt: new Date(),
+        })),
+      );
+      await prisma.attendanceDay.createMany({ data: attendanceRows as never });
+
+      // One completed task in period → incentive; one unrecovered advance.
+      await prisma.task.create({
+        data: {
+          title: `Payroll incentive task-${unique}`,
+          status: 'COMPLETED', assignedToEmployeeId: employeeId,
+          createdBy: createdUserIds[0]!, completedAt: new Date('2026-12-10T12:00:00.000Z'),
+        },
+      });
+      const advance = await owner.request('POST', '/api/v1/salary-advances', {
+        employeeId, amount: 500, reason: `Salary advance ${unique}`,
+      }, { 'Idempotency-Key': `advance-${unique}` });
+      assert.equal(advance.status, 201, JSON.stringify(advance.json));
+
+      const processed = await processPayrollRun(phase7RunId);
+      assert.equal(processed, 2);
+      const items = await prisma.payrollItem.findMany({ where: { payrollRunId: phase7RunId } });
+      assert.equal(items.length, 2);
+      const ownItem = items.find((i) => i.employeeId === employeeId)!;
+      employeePayslipId = ownItem.id;
+      outsidePayslipId = items.find((i) => i.employeeId === outsideEmployeeId)!.id;
+
+      // Decimal-exact calculation: fixed 40000, 24.5 paid of 26, 60 OT min, 1 task, 500 advance,
+      // PF 1800 (ceiling 15000 @12%), PT 355.38 (slab+flat).
+      assert.equal(ownItem.unpaidLeave.toString(), '2307.69');
+      assert.equal(ownItem.overtime.toString(), '288.47');
+      assert.equal(ownItem.incentives.toString(), '250');
+      assert.equal(ownItem.statutory.toString(), '2155.38');
+      assert.equal(ownItem.deductions.toString(), '4963.07');
+      assert.equal(ownItem.netPay.toFixed(2), '35575.40');
+      assert.equal((ownItem.breakdownJson as any).statutoryBreakdown.length, 2);
+
+      // Idempotent reprocess: no duplicate items, no double advance deduction.
+      assert.equal(await processPayrollRun(phase7RunId), 2);
+      assert.equal(await prisma.payrollItem.count({ where: { payrollRunId: phase7RunId } }), 2);
+      const recovered = await prisma.salaryAdvance.findUniqueOrThrow({ where: { id: advance.json.data.id } });
+      assert.equal(recovered.recoveredInRunId, phase7RunId);
+      assert.equal(await prisma.salaryAdvance.count({ where: { employeeId, recoveredInRunId: phase7RunId } }), 1);
+
+      const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
+      assert(audit.json.data.some((a: any) => a.action === 'payroll_processed'));
+      assert(!JSON.stringify(audit.json.data).includes('35575.4'));
+    });
+
+    await t.test('Phase 7: Owner-only approvals, lock, audited reversal and payslip authorization', async () => {
+      assert(managerClient && empClient && phase7RunId);
+      const basePath = `/api/v1/payroll/runs/${phase7RunId}`;
+
+      // Provision a real HR_ADMIN with MFA for the payroll-preparer role boundary.
+      const hrEmail = `payroll-hr-${unique}@swift.test`;
+      const hrPassword = `PayrollHr#${unique}#2026!Secure`;
+      const hrUser = await prisma.user.create({
+        data: {
+          email: hrEmail, fullName: 'Payroll HR', passwordHash: await hashPassword(hrPassword),
+          grants: { create: [{ role: 'HR_ADMIN', scopeDepartmentId: null, grantedBy: 'SYSTEM' }] },
+        },
+      });
+      createdUserIds.push(hrUser.id);
+      for (const prefix of ['login:*', 'mfa:*']) {
+        const keys = await redis.keys(prefix);
+        if (keys.length) await redis.del(...keys);
+      }
+      const hrClient = makeClient(base);
+      assert.equal((await hrClient.request('POST', '/api/v1/auth/login', { email: hrEmail, password: hrPassword })).status, 200);
+      const hrSetup = await hrClient.request('POST', '/api/v1/auth/mfa/setup');
+      assert.equal(hrSetup.status, 200);
+      assert.equal((await hrClient.request('POST', '/api/v1/auth/mfa/setup/confirm', {
+        enable: true, code: authenticator.generate(hrSetup.json.data.secret as string),
+      })).status, 200);
+
+      // Manager and Employee are denied all payroll run data; Employee sees only own payslip.
+      assert.equal((await managerClient.request('GET', '/api/v1/payroll/runs')).status, 403);
+      assert.equal((await managerClient.request('GET', '/api/v1/payslips')).status, 403);
+      assert(employeePayslipId && await prisma.payrollItem.findUnique({ where: { id: employeePayslipId } }));
+      const mgrPayslip = await managerClient.request('GET', `/api/v1/payslips/${employeePayslipId}`);
+      assert.equal(mgrPayslip.status, 403, JSON.stringify(mgrPayslip.json));
+      assert.equal((await managerClient.request('POST', `${basePath}/verify`, {},
+        { 'Idempotency-Key': `mgr-verify-${unique}` })).status, 403);
+      assert.equal((await empClient.request('GET', '/api/v1/payroll/runs')).status, 403);
+      assert.equal((await empClient.request('GET', `/api/v1/payslips/${outsidePayslipId}`)).status, 404);
+      const ownPayslip = await empClient.request('GET', `/api/v1/payslips/${employeePayslipId}`);
+      assert.equal(ownPayslip.status, 200, JSON.stringify(ownPayslip.json));
+      assert.equal(ownPayslip.json.data.netPay, '35575.4');
+
+      // HR prepares/verifies but cannot create statutory rules, owner-approve, lock or reverse.
+      assert.equal((await hrClient.request('GET', '/api/v1/payroll/runs')).status, 200);
+      assert.equal((await hrClient.request('POST', '/api/v1/statutory-rules', {
+        code: 'BAD_RULE', effectiveFrom: '2026-01-01',
+        configJson: { mode: 'RATE', base: 'BASIC', ratePercent: 1 },
+      }, { 'Idempotency-Key': `bad-rule-${unique}` })).status, 403);
+      assert.equal((await hrClient.request('POST', `${basePath}/owner-approve`, {},
+        { 'Idempotency-Key': `hr-owner-${unique}` })).status, 403);
+      assert.equal((await hrClient.request('POST', `${basePath}/verify`, {},
+        { 'Idempotency-Key': `verify-${unique}` })).status, 200);
+      assert.equal((await hrClient.request('POST', `${basePath}/hr-approve`, {},
+        { 'Idempotency-Key': `hr-app-${unique}` })).status, 200);
+      assert.equal((await hrClient.request('POST', `${basePath}/lock`, {},
+        { 'Idempotency-Key': `hr-lock-${unique}` })).status, 403);
+
+      // Owner-only final approval and lock; locked run is immutable.
+      assert.equal((await owner.request('POST', `${basePath}/owner-approve`, {},
+        { 'Idempotency-Key': `owner-app-${unique}` })).status, 200);
+      assert.equal((await owner.request('POST', `${basePath}/lock`, {},
+        { 'Idempotency-Key': `owner-lock-${unique}` })).status, 200);
+      assert.equal((await owner.request('POST', `${basePath}/verify`, {},
+        { 'Idempotency-Key': `locked-verify-${unique}` })).status, 409);
+      assert.equal((await owner.request('POST', `${basePath}/reverse`, { reason: 'short' },
+        { 'Idempotency-Key': `short-rev-${unique}` })).status, 400);
+      const reversed = await owner.request('POST', `${basePath}/reverse`,
+        { reason: `Audited correction required for ${unique}` },
+        { 'Idempotency-Key': `owner-rev-${unique}` });
+      assert.equal(reversed.status, 200, JSON.stringify(reversed.json));
+      assert.equal(reversed.json.data.status, 'REVERSED');
+
+      const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
+      for (const action of ['payroll_verify', 'payroll_hr_approve', 'payroll_owner_approve', 'payroll_lock', 'payroll_reverse', 'payslip_viewed']) {
+        assert(audit.json.data.some((a: any) => a.action === action), `missing audit action ${action}`);
+      }
+    });
   } finally {
     // Remove only rows created by this test; audit logs remain append-only.
     const daysToDelete = await prisma.attendanceDay.findMany({
@@ -566,6 +792,10 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
     await prisma.leaveType.deleteMany({ where: { id: { in: createdLeaveTypeIds } } });
     await prisma.task.deleteMany({ where: { OR: [{ createdBy: { in: createdUserIds } }, { templateId: { in: createdTemplateIds } }] } });
     await prisma.taskTemplate.deleteMany({ where: { id: { in: createdTemplateIds } } });
+    await prisma.payrollRun.deleteMany({ where: { id: { in: createdRunIds } } }); // cascades PayrollItem, SetNull on advances
+    await prisma.salaryAdvance.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });
+    await prisma.salaryStructure.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });
+    await prisma.statutoryRule.deleteMany({ where: { id: { in: createdRuleIds } } });
     await prisma.employee.updateMany({
       where: { id: { in: createdEmployeeIds }, userId: { not: null } },
       data: { userId: null },
@@ -574,6 +804,10 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
     await prisma.designation.deleteMany({ where: { id: { in: createdDesignationIds } } });
     await prisma.department.deleteMany({ where: { id: { in: createdDeptIds } } });
+    for (const prefix of ['login:*', 'mfa:*', 'bridge:*', 'reset:*']) {
+      const keys = await redis.keys(prefix);
+      if (keys.length) await redis.del(...keys);
+    }
     await redis.quit();
     await prisma.$disconnect();
     await new Promise<void>((resolve) => server.close(() => resolve()));

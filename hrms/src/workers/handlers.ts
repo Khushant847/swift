@@ -8,6 +8,7 @@ import { assertDateKey } from '../shared/time.js';
 import {
   detectOverdueTasks, generateRecurringTasks, scheduleDueSoonReminders,
 } from '../shared/tasks/service.js';
+import { processPayrollRun } from '../shared/payroll/service.js';
 
 export interface WorkerJobData {
   idempotencyKey: string;
@@ -68,8 +69,10 @@ export const jobHandlers: Record<QueueName, (job: Job<WorkerJobData>) => Promise
     logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Overdue detection completed');
   },
   'payroll-process': async (job) => {
-    // Phase 7: Decimal calculations + statutory snapshots in a DB transaction
-    logger.info({ jobId: job.id, queue: job.queueName }, 'Payroll process job received');
+    const runId = job.data.payload?.runId;
+    if (typeof runId !== 'string' || !runId) throw new Error('payroll-process requires payload.runId');
+    const count = await processPayrollRun(runId);
+    logger.info({ jobId: job.id, queue: job.queueName, runId, count }, 'Payroll processing completed');
   },
   'report-generate': async (job) => {
     // Phase 8: generate PDF/XLSX into private S3 + expiring signed URL

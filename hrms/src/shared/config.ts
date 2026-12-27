@@ -17,6 +17,7 @@ const envSchema = z.object({
   TRUST_PROXY: z.coerce.number().int().min(0).max(5).default(0),
   INTERNAL_METRICS_TOKEN: z.string().default(''),
   DATABASE_URL: z.string().min(1).default('postgresql://hrms_app:dev@127.0.0.1:5432/swift_hrms?schema=public'),
+  DATABASE_URL_POOLED: z.string().default(''),
   REDIS_URL: z.string().min(1).default('redis://127.0.0.1:6379'),
   FIELD_ENCRYPTION_KEY: z.string().default(''),
   SESSION_COOKIE_NAME: z.string().default('swift_hrms_session'),

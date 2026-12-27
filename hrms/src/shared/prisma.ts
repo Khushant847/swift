@@ -18,7 +18,9 @@ const globalForPrisma = globalThis as unknown as { hrmsPrisma?: PrismaClient };
 export function getPrisma(): PrismaClient {
   if (!globalForPrisma.hrmsPrisma) {
     globalForPrisma.hrmsPrisma = new PrismaClient({
-      datasources: { db: { url: withPool(env.DATABASE_URL) } },
+      // Runtime traffic uses the provider pooler when available (Prisma Postgres
+      // caps direct connections); migrations still use direct DATABASE_URL.
+      datasources: { db: { url: withPool(env.DATABASE_URL_POOLED || env.DATABASE_URL) } },
       log: env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
     });
   }

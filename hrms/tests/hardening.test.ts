@@ -42,6 +42,13 @@ test('PEM env values accept one-line escaped newlines from the keypair generator
   assert.match(configSource, /BRIDGE_PUBLIC_KEY_PEM:\s*pemString\(\)/);
 });
 
+test('Prisma runtime prefers the provider pooled URL while migrations keep direct DATABASE_URL', () => {
+  const prismaSource = readFileSync(join(root, 'src/shared/prisma.ts'), 'utf8');
+  assert.match(prismaSource, /env\.DATABASE_URL_POOLED \|\| env\.DATABASE_URL/);
+  const configSource = readFileSync(join(root, 'src/shared/config.ts'), 'utf8');
+  assert.match(configSource, /DATABASE_URL_POOLED: z\.string\(\)\.default\(''\)/);
+});
+
 test('workers register an error listener so Redis/connection errors cannot crash the daemon', () => {
   const workersSource = readFileSync(join(root, 'src/workers/index.ts'), 'utf8');
   assert.match(workersSource, /worker\.on\('error'/);

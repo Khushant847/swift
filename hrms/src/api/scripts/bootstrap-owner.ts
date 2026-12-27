@@ -41,7 +41,8 @@ async function main() {
     });
     await tx.passwordHistory.create({ data: { userId: created.id, passwordHash } });
     return created;
-  });
+  // Allow for slow first-connection / DNS handshakes against managed Postgres.
+  }, { maxWait: 15_000, timeout: 30_000 });
 
   await recordAudit(prisma, {
     actorUserId: user.id,

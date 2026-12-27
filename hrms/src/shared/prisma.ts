@@ -6,6 +6,7 @@ function withPool(url: string): string {
     const parsed = new URL(url);
     parsed.searchParams.set('connection_limit', '10');
     parsed.searchParams.set('pool_timeout', '20');
+    parsed.searchParams.set('connect_timeout', '15');
     return parsed.toString();
   } catch {
     return url;

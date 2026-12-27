@@ -45,6 +45,7 @@ test('PEM env values accept one-line escaped newlines from the keypair generator
 test('Prisma runtime prefers the provider pooled URL while migrations keep direct DATABASE_URL', () => {
   const prismaSource = readFileSync(join(root, 'src/shared/prisma.ts'), 'utf8');
   assert.match(prismaSource, /env\.DATABASE_URL_POOLED \|\| env\.DATABASE_URL/);
+  assert.match(prismaSource, /connect_timeout', '15'/);
   const configSource = readFileSync(join(root, 'src/shared/config.ts'), 'utf8');
   assert.match(configSource, /DATABASE_URL_POOLED: z\.string\(\)\.default\(''\)/);
 });

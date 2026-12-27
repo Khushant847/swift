@@ -79,8 +79,12 @@ const nextConfig = {
     return [
       // Option A: same-domain path routing to an independent HRMS deployment.
       // Only active when HRMS_ORIGIN is configured; cookies are Path=/workforce.
+      // The exact root rewrite avoids a trailing-slash redirect loop at /workforce.
       ...(workforceOrigin
-        ? [{ source: '/workforce/:path*', destination: `${workforceOrigin}/workforce/:path*` }]
+        ? [
+            { source: '/workforce', destination: `${workforceOrigin}/workforce` },
+            { source: '/workforce/:path*', destination: `${workforceOrigin}/workforce/:path*` },
+          ]
         : []),
       // The footer's "Sitemap" link points at /sitemap; Next.js reserves
       // sitemap.ts for the /sitemap.xml metadata route, so the human-readable

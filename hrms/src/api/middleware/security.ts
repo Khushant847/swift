@@ -6,16 +6,27 @@ import { corsOrigins, env, isProd } from '../../shared/config.js';
 import { AppError } from '../../shared/errors.js';
 import { inc, observeLatency } from '../../shared/metrics.js';
 import { randomToken } from '../../shared/crypto.js';
+import { logger } from '../../shared/logger.js';
+
+const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** Accept only a strictly safe client request id; otherwise generate one. Prevents header/log injection. */
+export function sanitizeRequestId(raw: string | undefined): string {
+  return raw && REQUEST_ID_RE.test(raw) ? raw : randomToken(8);
+}
 
 export function requestContext(req: Request, res: Response, next: NextFunction) {
-  req.id = (req.header('x-request-id') ?? randomToken(8)).slice(0, 64);
+  req.id = sanitizeRequestId(req.header('x-request-id'));
   res.setHeader('x-request-id', req.id);
   const start = Date.now();
   res.on('finish', () => {
     const route = req.route?.path ?? req.path.split('/').slice(0, 3).join('/');
     const labels = { method: req.method, status: String(res.statusCode), route };
+    const durationMs = Date.now() - start;
     inc('hrms_http_requests_total', labels);
-    observeLatency(`${req.method} ${route}`, Date.now() - start);
+    observeLatency(`${req.method} ${route}`, durationMs);
+    // Structured access log for Vercel/central logs: never includes query strings, bodies, cookies or tokens.
+    logger.info({ requestId: req.id, method: req.method, route, status: res.statusCode, durationMs }, 'http request');
   });
   next();
 }

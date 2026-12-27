@@ -26,6 +26,10 @@ for (const worker of workers) {
   worker.on('failed', (job, err) => {
     logger.error({ queue: worker.name, jobId: job?.id, attemptsMade: job?.attemptsMade, err }, 'Worker job failed');
   });
+  // Without an 'error' listener, transient Redis/connection errors become uncaught exceptions.
+  worker.on('error', (err) => {
+    logger.error({ queue: worker.name, err }, 'Worker error');
+  });
 }
 
 logger.info({ queues: QUEUE_NAMES.length }, 'Swift Workforce workers started');

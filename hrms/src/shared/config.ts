@@ -47,9 +47,16 @@ if (!parsed.success) {
 export const env = parsed.data;
 export const isProd = env.NODE_ENV === 'production';
 
+/** 32-byte AES-256-GCM key encoded as standard 44-char base64 (43 chars + '='). */
+export function isValidFieldEncryptionKey(value: string): boolean {
+  const trimmed = value.trim();
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(trimmed)) return false;
+  return Buffer.from(trimmed, 'base64').length === 32;
+}
+
 if (isProd) {
   const missing: string[] = [];
-  if (!env.FIELD_ENCRYPTION_KEY) missing.push('FIELD_ENCRYPTION_KEY');
+  if (!isValidFieldEncryptionKey(env.FIELD_ENCRYPTION_KEY)) missing.push('FIELD_ENCRYPTION_KEY (32 bytes base64)');
   if (!env.BRIDGE_PUBLIC_KEY_PEM) missing.push('BRIDGE_PUBLIC_KEY_PEM');
   if (!env.INTERNAL_METRICS_TOKEN) missing.push('INTERNAL_METRICS_TOKEN');
   if (env.DATABASE_URL.includes('127.0.0.1') || env.DATABASE_URL.includes('localhost')) {

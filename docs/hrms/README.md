@@ -16,7 +16,7 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | 8 | Reports (role-scoped CSV, private S3, ≤300s signed URLs, 10/hour) + Notifications (idempotent in-app/SMTP delivery, preferences, graceful email degradation) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 9 | Single gated "Swift Workforce" admin menu item + isolated asymmetric SSO bridge + HRMS callback page | Complete (local tests; bridge disabled by default, no HRMS prod deploy) |
 | 10 | Independent HRMS prod rollout kit: separate `swift-workforce` Vercel project (Services `web`/`api` containers + `workers` Daemon, `bom1`), fixed container entrypoints, preflight script, ordered activation/rollback runbook | Deployment kit Complete + preview verified; production activation pending secrets set by owner |
-| 11 | Post-launch hardening (monitoring, backups/retention, load baseline, policy inputs) | Pending production go-live |
+| 11 | Post-launch hardening (monitoring, backups/retention, load baseline, policy inputs) | Pre-launch hardening complete (code + docs + tests); production verification pending go-live |
 
 ## Phase 2 documents
 
@@ -60,6 +60,14 @@ Code capacity remains sized for 100 employees; setup, defaults and 2026 statutor
 - Separate Vercel project `swift-workforce` (`prj_WKo72hkIH2oOGzjiYZQXpvMPxCJL`) uses Vercel Services (Beta): `web` (`Dockerfile.web`, Next.js standalone `web/server.cjs`) and `api` (`Dockerfile.api`, `dist/api/src/api/server.js`), plus a production-only Vercel Daemon (Beta) `workers` (`Dockerfile.workers`, `dist/workers/src/workers/index.js`, 1 × `2Gi` in `bom1`).
 - Preview proof: `/workforce/login` serves HRMS HTML with `/workforce/_next/static/...`; `/workforce/health/live` is routed to the `api` service as `/health/live` and fails closed without production secrets (expected guard). Run `cd hrms && node scripts/preflight.mjs` before every rollout.
 - Production activation is intentionally **not** performed until the owner sets the HRMS secrets in the separate Vercel project; website `swift` remains unchanged (`HRMS_ORIGIN` unset).
+
+## Phase 11 — operational notes
+
+- See [`phase11-hardening.md`](./phase11-hardening.md) for the pre-launch audit table, monitoring/alerting matrix, backup/restore & retention runbook (draft RPO ≤15 min / RTO ≤4h — Owner sign-off pending), dependency triage (`npm audit --omit=dev`: 6 high / 4 moderate, fixes are breaking majors deferred to post-launch), load-smoke plan/thresholds, and post-activation checklist.
+- API now emits one structured Pino `http request` line per request with sanitized `x-request-id`, method, route pattern, status and duration; query strings, bodies, cookies and tokens are never logged.
+- Production boots fail closed if `FIELD_ENCRYPTION_KEY` is not strict 32-byte base64 (44-char padded); workers register an `error` listener so transient Redis errors cannot crash the daemon.
+- `hrms/scripts/load-smoke.mjs` is a zero-dependency, GET-only load smoke (localhost-only unless `--allow-remote`, remote requires HTTPS, token via env never printed).
+- **Do not rely on the `backup-schedule` queue:** its handler is log-only. Use provider-managed PITR/backups and the monthly restore drill until a real backup job exists.
 
 ## Phase 2 — 7-point report
 

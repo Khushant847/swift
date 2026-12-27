@@ -15,4 +15,4 @@ RUN npm ci --omit=dev --no-audit --no-fund
 COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=build /app/dist/workers ./dist/workers
 USER node
-CMD ["node", "dist/workers/workers/index.js"]
+CMD ["node", "dist/workers/src/workers/index.js"]

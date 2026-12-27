@@ -1,0 +1,35 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["bom1"],
+  "services": {
+    "web": {
+      "root": ".",
+      "runtime": "container",
+      "entrypoint": "Dockerfile.web"
+    },
+    "api": {
+      "root": ".",
+      "runtime": "container",
+      "entrypoint": "Dockerfile.api",
+      "rewrites": [
+        { "source": "/workforce/api/:path*", "destination": "/api/:path*" },
+        { "source": "/workforce/health/:path*", "destination": "/health/:path*" }
+      ]
+    }
+  },
+  "daemons": {
+    "workers": {
+      "root": ".",
+      "entrypoint": "Dockerfile.workers",
+      "instances": { "bom1": 1 },
+      "resources": { "requests": { "memory": "2Gi" } },
+      "terminationGracePeriodSeconds": 60
+    }
+  },
+  "rewrites": [
+    { "source": "/workforce/api/(.*)", "destination": { "service": "api" } },
+    { "source": "/workforce/health/(.*)", "destination": { "service": "api" } },
+    { "source": "/workforce/(.*)", "destination": { "service": "web" } },
+    { "source": "/workforce", "destination": { "service": "web" } }
+  ]
+}

@@ -15,7 +15,8 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | 7 | Payroll (versioned Owner-approved statutory rules, Decimal calculation in worker, pro-rata LOP, overtime/task incentives, advance recovery, approvals/lock/reversal, payslip authorization) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 8 | Reports (role-scoped CSV, private S3, ≤300s signed URLs, 10/hour) + Notifications (idempotent in-app/SMTP delivery, preferences, graceful email degradation) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 9 | Single gated "Swift Workforce" admin menu item + isolated asymmetric SSO bridge + HRMS callback page | Complete (local tests; bridge disabled by default, no HRMS prod deploy) |
-| 10–11 | Independent HRMS prod rollout → post-launch hardening | Pending production inputs |
+| 10 | Independent HRMS prod rollout kit: separate `swift-workforce` Vercel project (Services `web`/`api` containers + `workers` Daemon, `bom1`), fixed container entrypoints, preflight script, ordered activation/rollback runbook | Deployment kit Complete + preview verified; production activation pending secrets set by owner |
+| 11 | Post-launch hardening (monitoring, backups/retention, load baseline, policy inputs) | Pending production go-live |
 
 ## Phase 2 documents
 
@@ -52,6 +53,13 @@ Code capacity remains sized for 100 employees; setup, defaults and 2026 statutor
 - See [`phase9-sso-bridge.md`](./phase9-sso-bridge.md) for the exact token contract and activation env vars. The bridge stays disabled (`HRMS_BRIDGE_ENABLED` unset) until the independent HRMS deployment is live, so production never shows a dead menu item.
 - CMS admin gains **one** `Swift Workforce` item (super_admin only), gated by `GET /api/v1/admin/workforce/bridge/status`. `POST /api/v1/admin/workforce/bridge` signs a 45s RS256 token with a dedicated keypair and redirects to `/workforce/auth/bridge`; HRMS validates, claims single-use `jti`, and issues its own `Path=/workforce` session.
 - HRMS `/auth/bridge` uses a StrictMode-safe single-attempt guard and clears `code`/`state` from browser history after exchange.
+
+## Phase 10 — operational notes
+
+- See [`phase10-rollout.md`](./phase10-rollout.md) for the exact ordered runbook (keypair/secrets generation → migrations → `owner:bootstrap` → HRMS prod deploy → health gates → `sso_link` → CMS bridge + `HRMS_ORIGIN` activation → end-to-end checks → instant rollback switches).
+- Separate Vercel project `swift-workforce` (`prj_WKo72hkIH2oOGzjiYZQXpvMPxCJL`) uses Vercel Services (Beta): `web` (`Dockerfile.web`, Next.js standalone `web/server.cjs`) and `api` (`Dockerfile.api`, `dist/api/src/api/server.js`), plus a production-only Vercel Daemon (Beta) `workers` (`Dockerfile.workers`, `dist/workers/src/workers/index.js`, 1 × `2Gi` in `bom1`).
+- Preview proof: `/workforce/login` serves HRMS HTML with `/workforce/_next/static/...`; `/workforce/health/live` is routed to the `api` service as `/health/live` and fails closed without production secrets (expected guard). Run `cd hrms && node scripts/preflight.mjs` before every rollout.
+- Production activation is intentionally **not** performed until the owner sets the HRMS secrets in the separate Vercel project; website `swift` remains unchanged (`HRMS_ORIGIN` unset).
 
 ## Phase 2 — 7-point report
 

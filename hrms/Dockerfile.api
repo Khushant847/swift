@@ -16,4 +16,4 @@ COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=build /app/dist/api ./dist/api
 USER node
 EXPOSE 4100
-CMD ["node", "dist/api/api/server.js"]
+CMD ["node", "dist/api/src/api/server.js"]

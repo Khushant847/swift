@@ -13,7 +13,8 @@ const MODULES = [
   { label: 'Tasks', href: '/tasks', enabled: true },
   { label: 'Leave', href: '/leave', enabled: true },
   { label: 'Payroll', href: '/payroll', enabled: true },
-  { label: 'Reports', href: '#', enabled: false },
+  { label: 'Reports', href: '/reports', enabled: true },
+  { label: 'Notifications', href: '/notifications', enabled: true },
   { label: 'MFA', href: '/security/mfa', enabled: true },
   { label: 'Admin', href: '/admin', enabled: true },
 ];

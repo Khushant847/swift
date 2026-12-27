@@ -74,3 +74,11 @@ export const apiLimiter = redisRateLimit({
   max: 600,
   keyPrefix: 'api',
 });
+
+/** Reports: 10 exports/hour per authenticated user. */
+export const exportLimiter = redisRateLimit({
+  windowSeconds: 60 * 60,
+  max: 10,
+  keyPrefix: 'export',
+  accountKey: (req) => req.actor?.userId ?? null,
+});

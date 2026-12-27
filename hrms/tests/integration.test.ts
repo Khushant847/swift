@@ -20,6 +20,9 @@ import {
 } from '../src/shared/tasks/service.js';
 import { processPayrollRun } from '../src/shared/payroll/service.js';
 import { assertPayrollPeriod, workingDaysInPeriod } from '../src/shared/payroll.js';
+import { setReportStorageAdapter } from '../src/shared/reportStorage.js';
+import { generateReportExport, REPORT_EXPORT_TTL_MS } from '../src/shared/reports.js';
+import { deliverNotification, enqueueNotification } from '../src/shared/notifications.js';
 
 const execFileAsync = promisify(execFile);
 const RUN = process.env.RUN_INTEGRATION === '1';
@@ -87,7 +90,7 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
 
   try {
     // Test isolation: clear shared-IP auth limiter counters left by earlier runs.
-    for (const prefix of ['login:*', 'mfa:*', 'bridge:*', 'reset:*']) {
+    for (const prefix of ['login:*', 'mfa:*', 'bridge:*', 'reset:*', 'export:*']) {
       const keys = await redis.keys(prefix);
       if (keys.length) await redis.del(...keys);
     }
@@ -775,7 +778,171 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
         assert(audit.json.data.some((a: any) => a.action === action), `missing audit action ${action}`);
       }
     });
+
+    // Phase 8: private storage stub (production always uses private S3; adapter override is non-prod only).
+    const reportFiles = new Map<string, Buffer>();
+    setReportStorageAdapter({
+      isConfigured: () => true,
+      putReport: async (key, content) => {
+        reportFiles.set(key, content);
+        return { bytes: content.length };
+      },
+      presignDownload: async (key, expiresInSeconds = 300) => {
+        const ttl = Math.min(Math.max(1, expiresInSeconds), 300);
+        return {
+          downloadUrl: `https://private-reports.test/${key}?X-Amz-Expires=${ttl}&sig=stub`,
+          expiresInSeconds: ttl,
+        };
+      },
+      getReport: async (key) => reportFiles.get(key) ?? null,
+    });
+
+    await t.test('Phase 8: role-scoped CSV exports, worker generation, own-only expiring download and audit', async () => {
+      assert(managerClient && empClient && phase7RunId && employeeId && outsideEmployeeId);
+      const ownCode = `SW-${unique}`;
+      const outsideCode = `SWO-${unique}`;
+
+      const ownerKinds = await owner.request('GET', '/api/v1/reports/kinds');
+      const mgrKinds = await managerClient.request('GET', '/api/v1/reports/kinds');
+      const empKinds = await empClient.request('GET', '/api/v1/reports/kinds');
+      assert.equal(ownerKinds.status, 200);
+      assert(ownerKinds.json.data.includes('payroll'));
+      assert.equal(mgrKinds.json.data.includes('payroll'), false);
+      assert(mgrKinds.json.data.includes('team-attendance'));
+      assert.equal(empKinds.json.data.includes('team-attendance'), false);
+      assert(empKinds.json.data.includes('own-attendance'));
+
+      // Employee and Manager cannot request payroll exports.
+      const denied = await empClient.request('POST', '/api/v1/reports/exports',
+        { kind: 'payroll', format: 'CSV' }, { 'Idempotency-Key': `emp-payroll-${unique}` });
+      assert.equal(denied.status, 403);
+
+      async function requestAndGenerate(client: Client, kind: string, key: string): Promise<string> {
+        const res = await client.request('POST', '/api/v1/reports/exports',
+          { kind, format: 'CSV' }, { 'Idempotency-Key': key });
+        assert.equal(res.status, 202, JSON.stringify(res.json));
+        const id = res.json.data.id as string;
+        assert.equal((await generateReportExport(id)).status, 'READY');
+        // Idempotent replay does not regenerate or duplicate the file.
+        assert.equal((await generateReportExport(id)).status, 'READY');
+        const status = await client.request('GET', `/api/v1/reports/exports/${id}`);
+        assert.equal(status.json.data.status, 'READY');
+        assert(status.json.data.fileBytes > 0);
+        return id;
+      }
+
+      const mgrId = await requestAndGenerate(managerClient, 'team-attendance', `mgr-export-${unique}`);
+      const mgrCsv = (await getPrisma().reportExport.findUniqueOrThrow({ where: { id: mgrId } })).s3Key!;
+      const mgrContent = reportFiles.get(mgrCsv)!.toString('utf8');
+      assert(mgrContent.includes(ownCode), 'manager sees own-department employee');
+      assert(!mgrContent.includes(outsideCode), 'manager must not see outside-department employee');
+      assert(!mgrContent.includes('Net Pay'), 'manager export must not contain salary');
+
+      const empId = await requestAndGenerate(empClient, 'own-attendance', `emp-export-${unique}`);
+      const empKey = (await getPrisma().reportExport.findUniqueOrThrow({ where: { id: empId } })).s3Key!;
+      const empContent = reportFiles.get(empKey)!.toString('utf8');
+      assert(empContent.includes(ownCode));
+      assert(!empContent.includes(outsideCode));
+
+      const ownerId = await requestAndGenerate(owner, 'payroll', `owner-export-${unique}`);
+      const ownerKey = (await getPrisma().reportExport.findUniqueOrThrow({ where: { id: ownerId } })).s3Key!;
+      const payrollCsv = reportFiles.get(ownerKey)!.toString('utf8');
+      assert(payrollCsv.includes('Net Pay'));
+      assert(payrollCsv.includes(ownCode) && payrollCsv.includes(outsideCode));
+
+      // Own-only download with ≤300s signed URL and expiry enforcement.
+      assert.equal((await managerClient.request('GET', `/api/v1/reports/exports/${empId}/download`)).status, 404);
+      assert.equal((await empClient.request('GET', `/api/v1/reports/exports/${mgrId}`)).status, 404);
+      const download = await empClient.request('GET', `/api/v1/reports/exports/${empId}/download`);
+      assert.equal(download.status, 200, JSON.stringify(download.json));
+      assert.equal(download.json.data.expiresInSeconds, 300);
+      assert.match(download.json.data.downloadUrl, /X-Amz-Expires=300/);
+
+      await getPrisma().reportExport.update({
+        where: { id: empId },
+        data: { expiresAt: new Date(Date.now() - REPORT_EXPORT_TTL_MS) },
+      });
+      const expired = await empClient.request('GET', `/api/v1/reports/exports/${empId}/download`);
+      assert.equal(expired.status, 410);
+
+      const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
+      for (const action of ['report_export_requested', 'report_export_generated', 'report_downloaded']) {
+        assert(audit.json.data.some((a: any) => a.action === action), `missing audit action ${action}`);
+      }
+      assert(!JSON.stringify(audit.json.data).includes('35575.4'), 'audit must not leak salary amounts');
+    });
+
+    await t.test('Phase 8: export rate limit is 10/hour per user', async () => {
+      assert(empClient);
+      const keys = await redis.keys('export:*');
+      if (keys.length) await redis.del(...keys);
+      try {
+        for (let i = 0; i < 10; i++) {
+          const res = await empClient.request('POST', '/api/v1/reports/exports',
+            { kind: 'own-leave', format: 'CSV' }, { 'Idempotency-Key': `rl-${unique}-${i}` });
+          assert.equal(res.status, 202, `request ${i + 1}: ${JSON.stringify(res.json)}`);
+        }
+        const limited = await empClient.request('POST', '/api/v1/reports/exports',
+          { kind: 'own-leave', format: 'CSV' }, { 'Idempotency-Key': `rl-${unique}-11` });
+        assert.equal(limited.status, 429);
+      } finally {
+        const keys = await redis.keys('export:*');
+        if (keys.length) await redis.del(...keys);
+      }
+    });
+
+    await t.test('Phase 8: idempotent notification delivery, preferences and email-down degradation', async () => {
+      assert(empClient);
+      const ownerUser = await prisma.user.findUniqueOrThrow({ where: { email: ownerEmail } });
+      const eventId = `notice-${unique}-001`;
+      const event = {
+        eventId, userId: ownerUser.id, title: 'Export notice',
+        body: 'Your CSV export is ready.', kind: 'REPORT_READY' as const,
+      };
+      await enqueueNotification(event);
+      await enqueueNotification(event); // duplicate enqueue is idempotent
+      const first = await deliverNotification(eventId, event);
+      const second = await deliverNotification(eventId, event);
+      assert.equal(first.inApp, 'DELIVERED');
+      assert.equal(first.email, 'UNAVAILABLE'); // SMTP unconfigured → in-app still succeeds
+      assert.equal(second.inApp, 'ALREADY_DELIVERED');
+      assert.equal(second.email, 'ALREADY_ATTEMPTED');
+      assert.equal(await prisma.notification.count({ where: { eventId } }), 1);
+      assert.equal(await prisma.deliveryLog.count({ where: { eventId, channel: 'in_app' } }), 1);
+      assert.equal(await prisma.deliveryLog.count({ where: { eventId, channel: 'email' } }), 1);
+
+      const inbox = await owner.request('GET', '/api/v1/notifications');
+      assert.equal(inbox.status, 200);
+      const note = inbox.json.data.items.find((n: any) => n.title === 'Export notice');
+      assert(note && !note.readAt);
+      assert.equal((await empClient.request('POST', `/api/v1/notifications/${note.id}/read`)).status, 404);
+      const read = await owner.request('POST', `/api/v1/notifications/${note.id}/read`);
+      assert.equal(read.status, 200);
+      assert(read.json.data.readAt);
+
+      // Preferences honored: no in-app row and no email attempt when both disabled.
+      const prefs = await owner.request('PUT', '/api/v1/notifications/preferences',
+        { emailEnabled: false, inAppEnabled: false });
+      assert.equal(prefs.status, 200);
+      const offEventId = `notice-${unique}-002`;
+      const offEvent = { ...event, eventId: offEventId, title: 'Preferences off test' };
+      await deliverNotification(offEventId, offEvent);
+      assert.equal(await prisma.notification.count({ where: { eventId: offEventId } }), 0);
+      assert.equal((await prisma.deliveryLog.findUniqueOrThrow({ where: { eventId_channel: { eventId: offEventId, channel: 'in_app' } } })).status, 'SKIPPED');
+      assert.equal((await prisma.deliveryLog.findUniqueOrThrow({ where: { eventId_channel: { eventId: offEventId, channel: 'email' } } })).status, 'SKIPPED');
+
+      // Salary/PII is blocked from notification previews.
+      await assert.rejects(() => enqueueNotification({
+        ...event, eventId: `notice-${unique}-003`, title: 'Net pay ₹50000',
+      }), /salary or personal financial data/);
+
+      const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
+      assert(audit.json.data.some((a: any) => a.action === 'notification_preferences_updated'));
+    });
   } finally {
+    setReportStorageAdapter(null);
+    const exportKeys = await redis.keys('export:*');
+    if (exportKeys.length) await redis.del(...exportKeys);
     // Remove only rows created by this test; audit logs remain append-only.
     const daysToDelete = await prisma.attendanceDay.findMany({
       where: { employeeId: { in: createdEmployeeIds } }, select: { id: true },
@@ -796,6 +963,10 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
     await prisma.salaryAdvance.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });
     await prisma.salaryStructure.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });
     await prisma.statutoryRule.deleteMany({ where: { id: { in: createdRuleIds } } });
+    await prisma.deliveryLog.deleteMany({ where: { eventId: { contains: unique } } });
+    await prisma.notification.deleteMany({ where: { userId: { in: createdUserIds } } });
+    await prisma.notificationPreference.deleteMany({ where: { userId: { in: createdUserIds } } });
+    await prisma.reportExport.deleteMany({ where: { requestedBy: { in: createdUserIds } } });
     await prisma.employee.updateMany({
       where: { id: { in: createdEmployeeIds }, userId: { not: null } },
       data: { userId: null },
@@ -804,7 +975,7 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
     await prisma.designation.deleteMany({ where: { id: { in: createdDesignationIds } } });
     await prisma.department.deleteMany({ where: { id: { in: createdDeptIds } } });
-    for (const prefix of ['login:*', 'mfa:*', 'bridge:*', 'reset:*']) {
+    for (const prefix of ['login:*', 'mfa:*', 'bridge:*', 'reset:*', 'export:*']) {
       const keys = await redis.keys(prefix);
       if (keys.length) await redis.del(...keys);
     }

@@ -13,7 +13,8 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | 5 | Attendance (IST policy, shifts/holidays, corrections) + isolated biometric adapter interface | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 6 | Tasks (state machine, templates, reminders, overdue) + Leave (two-stage approval, balances, IST working-day count, attendance sync) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
 | 7 | Payroll (versioned Owner-approved statutory rules, Decimal calculation in worker, pro-rata LOP, overtime/task incentives, advance recovery, approvals/lock/reversal, payslip authorization) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
-| 8–11 | Reports → notifications → single admin menu item → prod rollout | Pending production inputs |
+| 8 | Reports (role-scoped CSV, private S3, ≤300s signed URLs, 10/hour) + Notifications (idempotent in-app/SMTP delivery, preferences, graceful email degradation) | Complete (local Postgres/Redis verified; no HRMS prod deploy) |
+| 9–11 | Single admin menu item → prod rollout → post-launch hardening | Pending production inputs |
 
 ## Phase 2 documents
 
@@ -34,6 +35,16 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 - **No statutory rates are hardcoded or guessed.** Payroll processing fails closed until an Owner creates versioned, effective-dated `StatutoryRule` configs (`RATE` or `SLAB`, wage ceiling, employee share, flat amount) via `POST /api/v1/statutory-rules`.
 - HTTP `POST /api/v1/payroll/runs` only creates a `DRAFT` run and enqueues `payroll-process`; the worker computes `PayrollItem` rows in a transaction using Decimal paise rounding, finalized attendance, approved paid leave, overtime, completed-task incentives, and unrecovered `SalaryAdvance` rows (tracked by `recoveredInRunId`).
 - Approval chain: `DRAFT → HR_VERIFIED → HR_APPROVED → OWNER_APPROVED → LOCKED`, or Owner-only `REVERSED` with a ≥10-character audited reason. Managers cannot read any salary data; Employees can read only their own payslips. Audit entries never contain monetary amounts.
+
+## 30-employee startup profile
+
+Code capacity remains sized for 100 employees; setup, defaults and 2026 statutory compliance guidance for the 30-employee startup are in [`startup-30-profile.md`](./startup-30-profile.md). No statutory rates are hardcoded.
+
+## Phase 8 — operational notes
+
+- `POST /api/v1/reports/exports` only queues a `report-generate` job (idempotent by `Idempotency-Key` and deterministic BullMQ job ID). The worker builds role-scoped CSV from read-only module views, writes to **private S3** (`AES256`, no public-read), and creates a **≤300s signed URL**. Export records expire after 24h; downloads are own-only and audited without salary amounts.
+- Until private S3 is configured, export requests fail closed with `503`. Without SMTP, `notification-deliver` marks the email channel `UNAVAILABLE`/`FAILED` while in-app delivery still succeeds; business transactions are never rolled back.
+- `DeliveryLog(eventId, channel)` uniqueness and `Notification.eventId` uniqueness make retries safe; notification previews are capped and reject salary/PII markers. CSV cells starting with `=`, `+`, `-`, `@`, TAB or CR are escaped against spreadsheet formula injection.
 
 ## Phase 2 — 7-point report
 

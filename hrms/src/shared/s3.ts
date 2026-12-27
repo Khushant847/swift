@@ -66,3 +66,49 @@ export async function verifyUploadedDocument(s3Key: string, expectedBytes: numbe
     throw AppError.badRequest('Uploaded document size does not match');
   }
 }
+
+const MAX_REPORT_BYTES = 5 * 1024 * 1024; // 5 MiB CSV cap for 100-employee exports
+export const MAX_SIGNED_URL_SECONDS = 300; // ≤5 min signed URLs
+
+function assertPrivateKey(s3Key: string): void {
+  if (
+    (!s3Key.startsWith('reports/') && !s3Key.startsWith('employees/')) ||
+    s3Key.includes('..') || s3Key.includes('\\')
+  ) {
+    throw AppError.badRequest('Invalid private object key');
+  }
+}
+
+/** Worker-side private upload for generated report exports (never public-read). */
+export async function putPrivateObject(
+  s3Key: string,
+  body: Buffer,
+  contentType: string,
+): Promise<{ bytes: number }> {
+  assertPrivateKey(s3Key);
+  if (body.length === 0 || body.length > MAX_REPORT_BYTES) {
+    throw AppError.badRequest('Report size out of bounds');
+  }
+  await s3().send(new PutObjectCommand({
+    Bucket: env.S3_BUCKET,
+    Key: s3Key,
+    Body: body,
+    ContentType: contentType,
+    ContentLength: body.length,
+    ContentDisposition: 'attachment; filename="report.csv"',
+    ServerSideEncryption: 'AES256',
+  }));
+  return { bytes: body.length };
+}
+
+/** Short-lived private download URL; expiresIn is clamped to ≤300s. */
+export async function presignPrivateDownload(
+  s3Key: string,
+  expiresInSeconds = MAX_SIGNED_URL_SECONDS,
+): Promise<{ downloadUrl: string; expiresInSeconds: number }> {
+  assertPrivateKey(s3Key);
+  const ttl = Math.min(Math.max(1, Math.floor(expiresInSeconds)), MAX_SIGNED_URL_SECONDS);
+  const command = new GetObjectCommand({ Bucket: env.S3_BUCKET, Key: s3Key });
+  const downloadUrl = await getSignedUrl(s3(), command, { expiresIn: ttl });
+  return { downloadUrl, expiresInSeconds: ttl };
+}

@@ -9,6 +9,8 @@ import {
   detectOverdueTasks, generateRecurringTasks, scheduleDueSoonReminders,
 } from '../shared/tasks/service.js';
 import { processPayrollRun } from '../shared/payroll/service.js';
+import { generateReportExport } from '../shared/reports.js';
+import { deliverNotification, notificationEventSchema } from '../shared/notifications.js';
 
 export interface WorkerJobData {
   idempotencyKey: string;
@@ -75,12 +77,17 @@ export const jobHandlers: Record<QueueName, (job: Job<WorkerJobData>) => Promise
     logger.info({ jobId: job.id, queue: job.queueName, runId, count }, 'Payroll processing completed');
   },
   'report-generate': async (job) => {
-    // Phase 8: generate PDF/XLSX into private S3 + expiring signed URL
-    logger.info({ jobId: job.id, queue: job.queueName }, 'Report generation job received');
+    const exportId = job.data.payload?.exportId;
+    if (typeof exportId !== 'string' || !exportId) {
+      throw new Error('report-generate requires payload.exportId');
+    }
+    const result = await generateReportExport(exportId);
+    logger.info({ jobId: job.id, queue: job.queueName, exportId, status: result.status }, 'Report generation completed');
   },
   'notification-deliver': async (job) => {
-    // Phase 8: email/in-app delivery; failures go to DLQ and never roll back business tx
-    logger.info({ jobId: job.id, queue: job.queueName }, 'Notification delivery job received');
+    const input = notificationEventSchema.parse(job.data.payload);
+    const result = await deliverNotification(input.eventId, input);
+    logger.info({ jobId: job.id, queue: job.queueName, eventId: result.eventId, inApp: result.inApp, email: result.email }, 'Notification delivery completed');
   },
   'backup-schedule': async (job) => {
     logger.info({ jobId: job.id, queue: job.queueName }, 'Backup schedule job received');

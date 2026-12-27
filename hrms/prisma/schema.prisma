@@ -511,6 +511,7 @@ model SalaryAdvance {
 // ── Modules 8, 9 & 10: Notifications, Reports, Audit & System ──
 model Notification {
   id        String    @id @default(cuid())
+  eventId   String?   @unique // deterministic idempotency key for outbox delivery
   userId    String
   title     String
   body      String // never include salary/PII in previews
@@ -541,8 +542,12 @@ model ReportExport {
   requestedBy String
   kind        String
   format      String
+  paramsJson  Json? // role scope snapshot at request time (no PII)
   s3Key       String?
+  fileBytes   Int?
   status      String    @default("QUEUED")
+  error       String?
+  completedAt DateTime?
   expiresAt   DateTime?
   createdAt   DateTime  @default(now())
   @@index([requestedBy, createdAt])

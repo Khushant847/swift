@@ -9,7 +9,7 @@ Employee onboarding and profile now support the extra HR information requested:
 - **Identity & contact:** father's name, Aadhaar number, PAN, address, phone, emergency contact, blood group.
 - **Qualification:** free-text qualification plus proof documents.
 - **Photo & documents:** profile photo, qualification proof, ID proof, other document (private storage, max 10 MiB each).
-- **Departments & designations:** management UI on `/admin` (HR_ADMIN and SUPER_ADMIN with MFA). Production data is **not** auto-seeded; the Owner/HR creates departments and designations in the UI.
+- **Departments & designations:** management UI on `/admin` (HR_ADMIN and SUPER_ADMIN with MFA). Production data is **not** auto-seeded; the Owner/HR creates departments and designations in the UI. `/admin` loads departments/designations independently from the MFA-gated audit log and grants, shows a direct **Enable MFA** notice when MFA is missing, and `/employees` onboarding includes quick-add department/designation controls that select the newly created option.
 - **Profile view:** masked sensitive fields by default, change history, documents list with short-lived signed links, edit form.
 
 ## 2. Data model & migration
@@ -74,15 +74,15 @@ No existing columns/tables were dropped or rewritten. Legacy `Document.s3Key` ke
 
 - `npm run db:validate` and `npm run db:generate` pass.
 - `npm run typecheck` passes (API + web).
-- `npm test` passes: 52 pass, 1 skipped (DB/Redis integration suite skipped without `RUN`). Includes new `tests/phase12.test.ts` covering Verhoeff Aadhaar, PAN/phone/blood-group validation, masks, audit redaction of new keys, keyed HMAC determinism, document kind/MIME policy, storage key binding against prefix traversal/MIME mismatch, and source-level checks that sensitive routes carry MFA + permission + key-binding guards.
+- `npm test` passes: 56 pass, 1 skipped (DB/Redis integration suite skipped without `RUN`). Includes `tests/phase12.test.ts` covering Verhoeff Aadhaar, PAN/phone/blood-group validation, masks, audit redaction of new keys, keyed HMAC determinism, document kind/MIME policy, storage key binding against prefix traversal/MIME mismatch, and source-level checks that sensitive routes carry MFA + permission + key-binding guards. `tests/uxOrganization.test.ts` covers `isMfaError`, independent Admin loaders, quick-add onboarding POSTs with idempotency keys, and direct Enable MFA links.
 - `node scripts/preflight.mjs` passes 8/8.
 - `npm run build` passes (API `tsc` + Next.js production build, `/employees` and `/admin` routes compile).
 
 ## 7. Operational notes, risks & pending items
 
 - **Production migration:** apply `20261227120000_phase12_employee_profile_documents` after taking/verifying a backup; it is additive. Then deploy `swift-workforce` production and verify health + login + MFA before using upload/reveal features.
-- **MFA dependency:** Owner (and any HR_ADMIN) must complete MFA enrollment at `/workforce/security/mfa` and enter the latest authenticator code; until then employee writes, document uploads/downloads, reveal, and department/designation creation return `403 MFA_SETUP_REQUIRED`.
-- **Department setup:** production has zero departments by design; Owner must create at least one department (and optionally designations) on `/workforce/admin` before onboarding the first employee.
+- **MFA dependency:** Owner (and any HR_ADMIN) must complete MFA enrollment at `/workforce/security/mfa` and enter the latest authenticator code; until then employee writes, document uploads/downloads, reveal, and department/designation creation return `403 MFA_SETUP_REQUIRED`. The UI surfaces a direct **Enable MFA** link on these errors; do not refresh the MFA setup page while enrolling because each `/mfa/setup` call generates a new secret.
+- **Department setup:** production has zero departments by design; after enabling MFA, Owner can create departments/designations either on `/workforce/admin` or with the quick-add controls in `/workforce/employees` onboarding before onboarding the first employee.
 - **No seed script was run:** avoid accidental production data insertion; onboarding is via UI/API.
 - **Residual risk — file content scanning:** uploads are validated by declared/verified MIME type, extension, size, and private storage, but there is no antivirus/DLP scanning. Do not treat uploaded documents as trusted executable content; serve only via short-lived signed links.
 - **Residual risk — backup coverage:** DB backups cover employee metadata; confirm a retention/backup policy for the private Vercel Blob store (`swift-workforce-docs`) and S3 fallback objects. Deleting an employee/document removes metadata and best-effort storage object; retention/legal-hold rules still require Owner/CA sign-off.

@@ -4,8 +4,9 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/lib/auth';
-import { apiFetch, HrmsApiError } from '@/lib/api';
+import { apiFetch, HrmsApiError, isMfaError } from '@/lib/api';
 import { uploadEmployeeDocument, type DocumentKind } from '@/lib/upload';
+import { ErrorNotice } from '@/components/ErrorNotice';
 import { Shell } from '@/components/Shell';
 
 type SensitiveField = 'fatherName' | 'aadhaar' | 'pan' | 'address';
@@ -119,8 +120,10 @@ function editFormFromProfile(profile: EmployeeProfile): EditForm {
   };
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof HrmsApiError ? err.message : fallback;
+interface UiError { message: string; mfa: boolean }
+
+function toUiError(err: unknown, fallback: string): UiError {
+  return { message: err instanceof HrmsApiError ? err.message : fallback, mfa: isMfaError(err) };
 }
 
 function formatBytes(bytes: number): string {
@@ -137,9 +140,12 @@ export default function EmployeesPage() {
   const [rows, setRows] = useState<Employee[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [designations, setDesignations] = useState<Designation[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [newDeptName, setNewDeptName] = useState('');
+  const [newDesignationTitle, setNewDesignationTitle] = useState('');
+  const [orgBusy, setOrgBusy] = useState<'department' | 'designation' | null>(null);
 
   const [form, setForm] = useState<OnboardForm>(EMPTY_ONBOARD);
 
@@ -147,7 +153,7 @@ export default function EmployeesPage() {
   const [profile, setProfile] = useState<EmployeeProfile | null>(null);
   const [documents, setDocuments] = useState<EmployeeDocument[]>([]);
   const [history, setHistory] = useState<HistoryRow[]>([]);
-  const [docsError, setDocsError] = useState<string | null>(null);
+  const [docsError, setDocsError] = useState<UiError | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [revealed, setRevealed] = useState<Partial<Record<SensitiveField, string | null>> | null>(null);
   const [revealBusy, setRevealBusy] = useState(false);
@@ -171,7 +177,7 @@ export default function EmployeesPage() {
       setForm((f) => ({ ...f, departmentId: f.departmentId || depts[0]?.id || '' }));
       setError(null);
     } catch (err) {
-      setError(errorMessage(err, 'Unable to load employees'));
+      setError(toUiError(err, 'Unable to load employees'));
     }
   }, []);
 
@@ -200,7 +206,7 @@ export default function EmployeesPage() {
       setProfile(p);
       setHistory(h);
     } catch (err) {
-      setError(errorMessage(err, 'Unable to load employee profile'));
+      setError(toUiError(err, 'Unable to load employee profile'));
     } finally {
       setDetailLoading(false);
     }
@@ -210,7 +216,7 @@ export default function EmployeesPage() {
       setDocsError(null);
     } catch (err) {
       setDocuments([]);
-      setDocsError(errorMessage(err, 'Unable to load documents'));
+      setDocsError(toUiError(err, 'Unable to load documents'));
     }
   }, []);
 
@@ -221,7 +227,7 @@ export default function EmployeesPage() {
       setDocsError(null);
     } catch (err) {
       setDocuments([]);
-      setDocsError(errorMessage(err, 'Unable to load documents'));
+      setDocsError(toUiError(err, 'Unable to load documents'));
     }
   }
 
@@ -262,9 +268,61 @@ export default function EmployeesPage() {
       await load();
       await openEmployee(created.id);
     } catch (err) {
-      setError(errorMessage(err, 'Create failed'));
+      setError(toUiError(err, 'Create failed'));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function onQuickAddDepartment() {
+    const name = newDeptName.trim();
+    if (name.length < 2) return;
+    setOrgBusy('department');
+    setError(null);
+    setNotice(null);
+    try {
+      const dept = await apiFetch<Department>('/departments', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({ name }),
+      });
+      setDepartments((prev) => {
+        const next = prev.some((d) => d.id === dept.id) ? prev : [...prev, dept];
+        return [...next].sort((a, b) => a.name.localeCompare(b.name));
+      });
+      setNewDeptName('');
+      setForm((f) => ({ ...f, departmentId: dept.id, designationId: '' }));
+      setNotice(`Department "${dept.name}" added and selected`);
+    } catch (err) {
+      setError(toUiError(err, 'Department creation failed'));
+    } finally {
+      setOrgBusy(null);
+    }
+  }
+
+  async function onQuickAddDesignation() {
+    const title = newDesignationTitle.trim();
+    if (title.length < 2) return;
+    setOrgBusy('designation');
+    setError(null);
+    setNotice(null);
+    try {
+      const created = await apiFetch<Designation>('/designations', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({ title, departmentId: form.departmentId || null }),
+      });
+      setDesignations((prev) => {
+        const next = prev.some((d) => d.id === created.id) ? prev : [...prev, created];
+        return [...next].sort((a, b) => a.title.localeCompare(b.title));
+      });
+      setNewDesignationTitle('');
+      setForm((f) => ({ ...f, designationId: created.id }));
+      setNotice(`Designation "${created.title}" added and selected`);
+    } catch (err) {
+      setError(toUiError(err, 'Designation creation failed'));
+    } finally {
+      setOrgBusy(null);
     }
   }
 
@@ -282,7 +340,7 @@ export default function EmployeesPage() {
       await load();
       if (activeId === id) await openEmployee(id);
     } catch (err) {
-      setError(errorMessage(err, 'Deactivation failed'));
+      setError(toUiError(err, 'Deactivation failed'));
     }
   }
 
@@ -300,7 +358,7 @@ export default function EmployeesPage() {
       setRevealed(data);
       setNotice('Sensitive details revealed. This action is recorded in the audit log.');
     } catch (err) {
-      setError(errorMessage(err, 'Unable to reveal sensitive details'));
+      setError(toUiError(err, 'Unable to reveal sensitive details'));
     } finally {
       setRevealBusy(false);
     }
@@ -352,7 +410,7 @@ export default function EmployeesPage() {
       const h = await apiFetch<HistoryRow[]>(`/employees/${profile.id}/history`).catch(() => []);
       setHistory(h);
     } catch (err) {
-      setError(errorMessage(err, 'Update failed'));
+      setError(toUiError(err, 'Update failed'));
     } finally {
       setBusy(false);
     }
@@ -371,7 +429,7 @@ export default function EmployeesPage() {
       setUploadInputKey((k) => k + 1);
       await reloadDocuments(activeId);
     } catch (err) {
-      setError(errorMessage(err, 'Document upload failed'));
+      setError(toUiError(err, 'Document upload failed'));
     } finally {
       setUploading(false);
     }
@@ -390,7 +448,7 @@ export default function EmployeesPage() {
       setNotice('Document deleted');
       await reloadDocuments(activeId);
     } catch (err) {
-      setError(errorMessage(err, 'Document delete failed'));
+      setError(toUiError(err, 'Document delete failed'));
     }
   }
 
@@ -408,19 +466,12 @@ export default function EmployeesPage() {
 
   return (
     <Shell title="Employees">
-      {error ? (
-        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          {error}
-          {/MFA/i.test(error) ? (
-            <> <Link href="/security/mfa" className="font-semibold underline">Set up MFA</Link></>
-          ) : null}
-        </div>
-      ) : null}
+      {error ? <ErrorNotice message={error.message} mfa={error.mfa} /> : null}
       {notice ? <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{notice}</div> : null}
 
       {!departments.length && canWrite ? (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          No departments exist yet. <Link href="/admin" className="font-semibold underline">Create a department in Admin</Link> before onboarding employees.
+          No departments exist yet. Use <strong>Quick add</strong> in the onboarding section below, or <Link href="/admin" className="font-semibold underline">create one in Admin</Link>, before onboarding employees.
         </div>
       ) : null}
 
@@ -591,7 +642,12 @@ export default function EmployeesPage() {
                     <button type="submit" disabled={uploading || !uploadFile} className="btn-primary !py-2">{uploading ? 'Uploading…' : 'Upload'}</button>
                   </form>
                 ) : null}
-                {docsError ? <p className="mt-2 text-xs text-amber-700">{docsError}</p> : null}
+                {docsError ? (
+                  <p className="mt-2 text-xs text-amber-700">
+                    {docsError.message}
+                    {docsError.mfa ? <> <Link href="/security/mfa" className="font-semibold underline">Enable MFA</Link></> : null}
+                  </p>
+                ) : null}
                 <ul className="mt-3 space-y-2 text-sm">
                   {documents.map((doc) => (
                     <li key={doc.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-ice/60 px-3 py-2">
@@ -637,6 +693,41 @@ export default function EmployeesPage() {
               <h2 className="text-sm font-semibold text-navy">Onboard employee</h2>
               <p className="text-xs text-navy/50">Sensitive identity fields are encrypted at rest and shown masked. Upload photo and documents after creating the employee.</p>
             </div>
+          </div>
+          <div className="mt-4 rounded-xl border border-navy/10 bg-ice/40 p-4">
+            <h3 className="text-sm font-semibold text-navy">Quick add department or designation</h3>
+            <p className="mt-1 text-xs text-navy/50">Missing an option? Add it here and it will be selected automatically. Owner/HR Admin must have authenticator MFA enabled.</p>
+            <div className="mt-3 grid gap-4 sm:grid-cols-2">
+              <form onSubmit={(e) => { e.preventDefault(); void onQuickAddDepartment(); }} className="space-y-1.5">
+                <div className="flex flex-wrap gap-2">
+                  <input aria-label="New department name" required minLength={2} maxLength={120} className="input min-w-[200px] flex-1" placeholder="New department name" value={newDeptName} onChange={(e) => setNewDeptName(e.target.value)} />
+                  <button type="submit" disabled={orgBusy !== null || newDeptName.trim().length < 2} className="btn-secondary !py-2 text-xs">
+                    {orgBusy === 'department' ? 'Adding…' : 'Add department'}
+                  </button>
+                </div>
+                <p className="text-xs text-navy/50">
+                  {departments.length ? 'New departments appear in the Department dropdown below.' : 'No departments yet. Add the first department here.'}
+                </p>
+              </form>
+              <form onSubmit={(e) => { e.preventDefault(); void onQuickAddDesignation(); }} className="space-y-1.5">
+                <div className="flex flex-wrap gap-2">
+                  <input aria-label="New designation title" required minLength={2} maxLength={120} className="input min-w-[200px] flex-1" placeholder="New designation (e.g. Service Engineer)" value={newDesignationTitle} onChange={(e) => setNewDesignationTitle(e.target.value)} />
+                  <button type="submit" disabled={orgBusy !== null || newDesignationTitle.trim().length < 2} className="btn-secondary !py-2 text-xs">
+                    {orgBusy === 'designation' ? 'Adding…' : 'Add designation'}
+                  </button>
+                </div>
+                <p className="text-xs text-navy/50">
+                  {form.departmentId
+                    ? 'Linked to the department currently selected below.'
+                    : 'Select a department below first to link this designation to it.'}
+                </p>
+              </form>
+            </div>
+            {error?.mfa ? (
+              <p className="mt-3 text-xs text-red-700">
+                MFA setup is required before adding options. <Link href="/security/mfa" className="font-semibold underline">Enable MFA</Link>, then try again.
+              </p>
+            ) : null}
           </div>
           <form onSubmit={onCreate} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <label className="text-xs text-navy/60">Employee code *

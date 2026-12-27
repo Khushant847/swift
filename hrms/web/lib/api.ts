@@ -13,6 +13,11 @@ export class HrmsApiError extends Error {
   }
 }
 
+/** True when the API rejected a privileged action because authenticator MFA is not enrolled. */
+export function isMfaError(err: unknown): boolean {
+  return err instanceof HrmsApiError && (err.code === 'MFA_SETUP_REQUIRED' || /MFA/i.test(err.message));
+}
+
 export function csrfToken(): string | null {
   if (typeof document === 'undefined') return null;
   const match = document.cookie.match(/(?:^|;\s*)swift_hrms_csrf=([^;]+)/);

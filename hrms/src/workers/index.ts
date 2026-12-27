@@ -1,11 +1,20 @@
 import { Worker } from 'bullmq';
+import { Redis } from 'ioredis';
 import { QUEUE_NAMES } from '../shared/queues.js';
-import { getRedis } from '../shared/redis.js';
+import { env } from '../shared/config.js';
 import { jobHandlers } from './handlers.js';
 import { logger } from '../shared/logger.js';
 import { getPrisma } from '../shared/prisma.js';
 
-const connection = getRedis();
+// BullMQ Workers use blocking commands and require maxRetriesPerRequest: null.
+const connection = new Redis(env.REDIS_URL, {
+  maxRetriesPerRequest: null,
+  enableReadyCheck: true,
+  lazyConnect: false,
+});
+connection.on('error', (err) => {
+  logger.error({ err }, 'Worker Redis error');
+});
 const workers = QUEUE_NAMES.map(
   (name) =>
     new Worker<import('./handlers.js').WorkerJobData>(

@@ -54,6 +54,8 @@ test('workers register an error listener so Redis/connection errors cannot crash
   const workersSource = readFileSync(join(root, 'src/workers/index.ts'), 'utf8');
   assert.match(workersSource, /worker\.on\('error'/);
   assert.match(workersSource, /clearInterval\(heartbeat\)/);
+  assert.match(workersSource, /maxRetriesPerRequest: null/);
+  assert.doesNotMatch(workersSource, /getRedis\(\)/);
 });
 
 test('load-smoke summarize computes percentiles, error rate and status histogram', () => {

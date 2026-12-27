@@ -1,16 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import { S3Client, HeadObjectCommand, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, HeadObjectCommand, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { env } from './config.js';
 import { AppError } from './errors.js';
 
 export const MAX_DOCUMENT_BYTES = 10 * 1024 * 1024; // 10 MiB
-const ALLOWED_MIME = new Map<string, string>([
+export const ALLOWED_DOCUMENT_MIME = new Map<string, string>([
   ['application/pdf', 'pdf'],
   ['image/jpeg', 'jpg'],
   ['image/png', 'png'],
   ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'],
 ]);
+export const ALLOWED_PHOTO_MIME = new Set(['image/jpeg', 'image/png']);
+
+export function extensionForMime(mimeType: string): string | undefined {
+  return ALLOWED_DOCUMENT_MIME.get(mimeType);
+}
 
 let client: S3Client | null = null;
 
@@ -32,39 +37,69 @@ function s3(): S3Client {
 }
 
 export function buildDocumentKey(employeeId: string, mimeType: string): string {
-  const ext = ALLOWED_MIME.get(mimeType);
+  const ext = extensionForMime(mimeType);
   if (!ext) throw AppError.badRequest('Unsupported document type');
   // employeeId is a Prisma cuid; sanitize defensively before using in an S3 key.
   const safeId = employeeId.replace(/[^A-Za-z0-9_-]/g, '');
-  return ` employees/${safeId}/${randomUUID()}.${ext}`.trimStart();
+  return `employees/${safeId}/${randomUUID()}.${ext}`;
 }
 
-export async function presignDocumentUpload(s3Key: string, mimeType: string) {
+export async function presignDocumentUpload(s3Key: string, mimeType: string, sizeBytes: number) {
+  if (!Number.isInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_DOCUMENT_BYTES) {
+    throw AppError.badRequest('Document size out of bounds');
+  }
   const command = new PutObjectCommand({
     Bucket: env.S3_BUCKET,
     Key: s3Key,
     ContentType: mimeType,
-    ContentLength: MAX_DOCUMENT_BYTES,
+    ContentLength: sizeBytes,
     ServerSideEncryption: 'AES256',
   });
   const uploadUrl = await getSignedUrl(s3(), command, { expiresIn: 120 });
   return { uploadUrl, expiresInSeconds: 120 };
 }
 
-export async function presignDocumentDownload(s3Key: string) {
+export async function presignDocumentDownload(s3Key: string, expiresInSeconds = 300) {
+  const ttl = Math.min(Math.max(1, Math.floor(expiresInSeconds)), 300);
   const command = new GetObjectCommand({ Bucket: env.S3_BUCKET, Key: s3Key });
-  const downloadUrl = await getSignedUrl(s3(), command, { expiresIn: 300 });
-  return { downloadUrl, expiresInSeconds: 300 };
+  const downloadUrl = await getSignedUrl(s3(), command, { expiresIn: ttl });
+  return { downloadUrl, expiresInSeconds: ttl };
 }
 
-/** Confirm the client actually uploaded an object of expected size before recording metadata. */
-export async function verifyUploadedDocument(s3Key: string, expectedBytes: number): Promise<void> {
-  if (!s3Key.startsWith('employees/') || s3Key.includes('..')) throw AppError.badRequest('Invalid document key');
-  const head = await s3().send(new HeadObjectCommand({ Bucket: env.S3_BUCKET, Key: s3Key }));
+/** Confirm the client actually uploaded an object of expected size/type under this employee's prefix. */
+export async function verifyUploadedDocument(
+  s3Key: string,
+  employeeId: string,
+  expectedBytes: number,
+  expectedMime: string,
+): Promise<void> {
+  const safeId = employeeId.replace(/[^A-Za-z0-9_-]/g, '');
+  const ext = extensionForMime(expectedMime);
+  if (
+    !ext || !s3Key.startsWith(`employees/${safeId}/`) || !s3Key.endsWith(`.${ext}`) ||
+    s3Key.includes('..') || s3Key.includes('\\')
+  ) {
+    throw AppError.badRequest('Invalid document key');
+  }
+  let head;
+  try {
+    head = await s3().send(new HeadObjectCommand({ Bucket: env.S3_BUCKET, Key: s3Key }));
+  } catch {
+    throw AppError.badRequest('Uploaded document not found');
+  }
   const actual = head.ContentLength ?? 0;
   if (actual <= 0 || actual > MAX_DOCUMENT_BYTES || actual !== expectedBytes) {
     throw AppError.badRequest('Uploaded document size does not match');
   }
+  const actualMime = (head.ContentType ?? '').split(';')[0]?.trim().toLowerCase();
+  if (actualMime !== expectedMime.toLowerCase()) {
+    throw AppError.badRequest('Uploaded document type does not match');
+  }
+}
+
+export async function deleteS3Object(s3Key: string): Promise<void> {
+  assertPrivateKey(s3Key);
+  await s3().send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: s3Key }));
 }
 
 const MAX_REPORT_BYTES = 5 * 1024 * 1024; // 5 MiB CSV cap for 100-employee exports

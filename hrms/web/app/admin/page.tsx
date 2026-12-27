@@ -28,31 +28,39 @@ interface AuditRow {
 }
 
 interface Department { id: string; name: string }
+interface Designation { id: string; title: string; departmentId: string | null }
 
 export default function AdminPage() {
   const { loading, user, grants } = useAuth();
   const router = useRouter();
   const isOwner = grants.some((g) => g.role === 'SUPER_ADMIN');
-  const canAudit = grants.some((g) => g.role === 'SUPER_ADMIN' || g.role === 'HR_ADMIN');
+  const canWrite = grants.some((g) => g.role === 'SUPER_ADMIN' || g.role === 'HR_ADMIN');
+  const canAudit = canWrite;
   const [grantRows, setGrantRows] = useState<GrantRow[]>([]);
   const [auditRows, setAuditRows] = useState<AuditRow[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
+  const [designations, setDesignations] = useState<Designation[]>([]);
   const [entityType, setEntityType] = useState('');
   const [grantForm, setGrantForm] = useState({ userId: '', role: 'EMPLOYEE', scopeDepartmentId: '' });
   const [revokeId, setRevokeId] = useState('');
+  const [deptName, setDeptName] = useState('');
+  const [designationForm, setDesignationForm] = useState({ title: '', departmentId: '' });
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async (filter = entityType) => {
     try {
-      const [audit, depts, roleGrants] = await Promise.all([
+      const [audit, depts, desigs, roleGrants] = await Promise.all([
         canAudit ? apiFetch<AuditRow[]>(`/admin/audit-logs?limit=50${filter ? `&entityType=${encodeURIComponent(filter)}` : ''}`) : Promise.resolve([]),
         apiFetch<Department[]>('/departments'),
+        apiFetch<Designation[]>('/designations'),
         isOwner ? apiFetch<GrantRow[]>('/admin/grants') : Promise.resolve([]),
       ]);
       setAuditRows(audit);
       setDepartments(depts);
+      setDesignations(desigs);
+      setDesignationForm((f) => ({ ...f, departmentId: f.departmentId || depts[0]?.id || '' }));
       setGrantRows(roleGrants);
       setError(null);
     } catch (err) {
@@ -92,6 +100,48 @@ export default function AdminPage() {
     }
   }
 
+  async function onCreateDepartment(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiFetch('/departments', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({ name: deptName }),
+      });
+      setDeptName('');
+      setNotice('Department created');
+      await load();
+    } catch (err) {
+      setError(err instanceof HrmsApiError ? err.message : 'Department creation failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onCreateDesignation(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiFetch('/designations', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({ title: designationForm.title, departmentId: designationForm.departmentId || null }),
+      });
+      setDesignationForm({ title: '', departmentId: departments[0]?.id || '' });
+      setNotice('Designation created');
+      await load();
+    } catch (err) {
+      setError(err instanceof HrmsApiError ? err.message : 'Designation creation failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function onRevokeGrant(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
@@ -121,6 +171,52 @@ export default function AdminPage() {
     <Shell title="Admin & Audit">
       {error ? <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div> : null}
       {notice ? <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{notice}</div> : null}
+
+      {canWrite ? (
+        <section className="card p-5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-navy">Departments &amp; designations</h2>
+              <p className="text-xs text-navy/50">Create at least one department before onboarding employees. Designations help filter roles by department.</p>
+            </div>
+          </div>
+          <div className="mt-4 grid gap-6 lg:grid-cols-2">
+            <div>
+              <form onSubmit={onCreateDepartment} className="flex flex-wrap gap-2">
+                <input aria-label="Department name" required minLength={2} maxLength={120} className="input min-w-[200px] flex-1" placeholder="New department name" value={deptName} onChange={(e) => setDeptName(e.target.value)} />
+                <button type="submit" disabled={busy || deptName.trim().length < 2} className="btn-primary !py-2">Add department</button>
+              </form>
+              <ul className="mt-3 space-y-1.5 text-sm">
+                {departments.map((d) => (
+                  <li key={d.id} className="rounded-lg bg-ice/60 px-3 py-2">{d.name}</li>
+                ))}
+                {!departments.length ? <li className="text-xs text-navy/50">No departments yet.</li> : null}
+              </ul>
+            </div>
+            <div>
+              <form onSubmit={onCreateDesignation} className="space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  <input aria-label="Designation title" required minLength={2} maxLength={120} className="input min-w-[180px] flex-1" placeholder="New designation (e.g. Service Engineer)" value={designationForm.title} onChange={(e) => setDesignationForm({ ...designationForm, title: e.target.value })} />
+                  <select aria-label="Designation department" className="input !w-auto" value={designationForm.departmentId} onChange={(e) => setDesignationForm({ ...designationForm, departmentId: e.target.value })} disabled={!departments.length}>
+                    <option value="">No specific department</option>
+                    {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                  </select>
+                </div>
+                <button type="submit" disabled={busy || designationForm.title.trim().length < 2} className="btn-primary !py-2">Add designation</button>
+              </form>
+              <ul className="mt-3 space-y-1.5 text-sm">
+                {designations.map((d) => (
+                  <li key={d.id} className="rounded-lg bg-ice/60 px-3 py-2">
+                    {d.title}
+                    <span className="ml-2 text-xs text-navy/50">{d.departmentId ? departments.find((dept) => dept.id === d.departmentId)?.name ?? 'Department' : 'Any department'}</span>
+                  </li>
+                ))}
+                {!designations.length ? <li className="text-xs text-navy/50">No designations yet.</li> : null}
+              </ul>
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       {isOwner ? (
         <>

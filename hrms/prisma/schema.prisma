@@ -187,6 +187,16 @@ model Employee {
   status              EmploymentStatus @default(ACTIVE)
   shiftId             String?
   emergencyContactEnc String?
+  fatherNameEnc       String?
+  aadhaarEnc          String?
+  aadhaarLast4        String?
+  aadhaarHash         String?          @unique
+  panEnc              String?
+  panLast4            String?
+  panHash             String?          @unique
+  addressEnc          String?
+  qualification       String?
+  bloodGroup          String?
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
   deletedAt           DateTime?
@@ -216,16 +226,19 @@ model EmployeeHistory {
 }
 
 model Document {
-  id          String   @id @default(cuid())
-  employeeId  String
-  kind        String
-  s3Key       String   @unique
-  mimeType    String
-  sizeBytes   Int
-  uploadedBy  String
-  uploadedAt  DateTime @default(now())
-  employee    Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  id              String   @id @default(cuid())
+  employeeId      String
+  kind            String
+  s3Key           String   @unique
+  storageProvider String   @default("s3")
+  originalName    String?
+  mimeType        String
+  sizeBytes       Int
+  uploadedBy      String
+  uploadedAt      DateTime @default(now())
+  employee        Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   @@index([employeeId])
+  @@index([employeeId, kind])
 }
 
 // ── Modules 3 & 4: Attendance & Biometric Adapter ──────────────

@@ -48,7 +48,7 @@ export function Shell({ children, title }: { children: ReactNode; title: string 
 
       <div className="mx-auto grid max-w-7xl gap-6 px-4 py-6 lg:grid-cols-[220px_minmax(0,1fr)]">
         <nav aria-label="HRMS modules" className="flex gap-2 overflow-x-auto pb-1 lg:block lg:overflow-visible">
-          {MODULES.filter((m) => m.label !== 'Admin' || grants.some((g) => g.role === 'SUPER_ADMIN')).map((m) =>
+          {MODULES.filter((m) => m.label !== 'Admin' || grants.some((g) => g.role === 'SUPER_ADMIN' || g.role === 'HR_ADMIN')).map((m) =>
             m.enabled ? (
               <Link key={m.label} href={m.href} className="block shrink-0 rounded-lg px-3 py-2 text-sm font-medium text-navy hover:bg-white">
                 {m.label}

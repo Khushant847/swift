@@ -17,6 +17,7 @@ Independent HRMS for M/S Swift Instruments. The public website (`apps/web`), adm
 | 9 | Single gated "Swift Workforce" admin menu item + isolated asymmetric SSO bridge + HRMS callback page | Complete (local tests; bridge disabled by default, no HRMS prod deploy) |
 | 10 | Independent HRMS prod rollout kit: separate `swift-workforce` Vercel project (Services `web`/`api` containers + `workers` Daemon, `bom1`), fixed container entrypoints, preflight script, ordered activation/rollback runbook | Deployment kit Complete + preview verified; production activation pending secrets set by owner |
 | 11 | Post-launch hardening (monitoring, backups/retention, load baseline, policy inputs) | Pre-launch hardening complete (code + docs + tests); production verification pending go-live |
+| 12 | Employee profile expansion (father's name, Aadhaar, PAN, address, qualification, blood group, photo) + encrypted/masked sensitive fields + private document storage (Vercel Blob preferred, S3 fallback) + Department/Designation UI | Implemented (code + additive migration + tests + build); production activation pending |
 
 ## Phase 2 documents
 
@@ -68,6 +69,14 @@ Code capacity remains sized for 100 employees; setup, defaults and 2026 statutor
 - Production boots fail closed if `FIELD_ENCRYPTION_KEY` is not strict 32-byte base64 (44-char padded); workers register an `error` listener so transient Redis errors cannot crash the daemon.
 - `hrms/scripts/load-smoke.mjs` is a zero-dependency, GET-only load smoke (localhost-only unless `--allow-remote`, remote requires HTTPS, token via env never printed).
 - **Do not rely on the `backup-schedule` queue:** its handler is log-only. Use provider-managed PITR/backups and the monthly restore drill until a real backup job exists.
+
+## Phase 12 — operational notes
+
+- See [`phase12-employee-documents.md`](./phase12-employee-documents.md) for the full scope, API summary, security controls, storage provider selection and pending items.
+- Sensitive fields (`fatherNameEnc`, `aadhaarEnc`, `panEnc`, `addressEnc`) are AES-256-GCM encrypted with `FIELD_ENCRYPTION_KEY`; Aadhaar/PAN duplicates are detected by keyed HMAC. Responses stay masked (`XXXX XXXX 1234` / `XXXXXX1234` / `••••••`); full reveal is HR/Owner + MFA + audited (`employee_sensitive_revealed`, fields only).
+- Private employee documents use a **separate** Vercel Blob store (`swift-workforce-docs`) by default with S3 fallback (`DOCUMENT_STORAGE_PROVIDER` optional). Keys are bound to `employees/<employeeId>/<uuid>.<ext>`; uploads verified (pathname, size, MIME); downloads use signed URLs capped at 300s.
+- HR_ADMIN/SUPER_ADMIN (MFA) manage departments and designations on `/workforce/admin`; no production seed was applied. `/workforce/employees` has full onboarding, profile/detail, reveal, edit, photo/document upload/delete and history UI.
+- Additive migration: `20261227120000_phase12_employee_profile_documents`.
 
 ## Phase 2 — 7-point report
 

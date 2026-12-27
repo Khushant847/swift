@@ -1,17 +1,42 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
+import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
 import { getPrisma } from '../../shared/prisma.js';
 import { AppError, asyncHandler } from '../../shared/errors.js';
 import { assertEmployeeAccess, employeeScopeWhere } from '../../shared/rbac.js';
 import { recordAudit } from '../../shared/audit.js';
+import { logger } from '../../shared/logger.js';
 import { requireAuth, requireMfaForPrivileged, requirePermission } from '../middleware/auth.js';
 import { validateBody, validateQuery } from '../middleware/validate.js';
 import { requireIdempotency, checkIdempotency, recordIdempotency } from '../middleware/idempotency.js';
-import { encryptField } from '../../shared/crypto.js';
+import { decryptField, encryptField, hmacField } from '../../shared/crypto.js';
 import {
-  buildDocumentKey, isS3Configured, MAX_DOCUMENT_BYTES,
-  presignDocumentDownload, presignDocumentUpload, verifyUploadedDocument,
-} from '../../shared/s3.js';
+  BLOOD_GROUPS,
+  SENSITIVE_EMPLOYEE_FIELDS,
+  maskAadhaar,
+  maskPan,
+  maskProtected,
+  normalizeAadhaar,
+  normalizePan,
+  normalizePhone,
+  sensitiveLast4,
+} from '../../shared/employeeProfile.js';
+import {
+  DOCUMENT_KINDS,
+  assertDocumentKeyForEmployee,
+  buildStorageKey,
+  deleteStorageDocument,
+  getDocumentStorageProvider,
+  isAllowedMimeForKind,
+  isDocumentStorageConfigured,
+  isDocumentStorageConfiguredFor,
+  presignStorageDownload,
+  presignStorageUpload,
+  verifyUploadedStorageDocument,
+  type DocumentStorageProvider,
+} from '../../shared/documentStorage.js';
+import { MAX_DOCUMENT_BYTES } from '../../shared/s3.js';
 
 export const employeesRouter = Router();
 employeesRouter.use(requireAuth);
@@ -28,32 +53,162 @@ employeesRouter.get('/', validateQuery(listQuery), asyncHandler(async (req, res)
     orderBy: { id: 'asc' },
     select: {
       id: true, employeeCode: true, fullName: true, email: true, departmentId: true,
-      designationId: true, status: true, joiningDate: true,
+      designationId: true, status: true, joiningDate: true, qualification: true, bloodGroup: true,
     },
   });
   return res.json({ success: true, data: rows, nextCursor: rows.length === limit ? rows[rows.length - 1]!.id : null });
 }));
 
+const emptyToUndefined = (value: unknown) =>
+  typeof value === 'string' && value.trim() === '' ? undefined : value;
+
+const optionalText = (min: number, max: number) =>
+  z.preprocess(emptyToUndefined, z.string().trim().min(min).max(max).optional());
+
+const optionalId = z.preprocess(emptyToUndefined, z.string().min(1).optional());
+const nullableId = z.preprocess(emptyToUndefined, z.string().min(1).nullable().optional());
+
+const optionalPhone = z.preprocess(emptyToUndefined, z.string().trim().optional().transform((value, ctx) => {
+  if (value === undefined) return undefined;
+  try {
+    return normalizePhone(value);
+  } catch (err) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: err instanceof Error ? err.message : 'Invalid phone number' });
+    return z.NEVER;
+  }
+}));
+
+const optionalAadhaar = z.preprocess(emptyToUndefined, z.string().trim().optional().transform((value, ctx) => {
+  if (value === undefined) return undefined;
+  try {
+    return normalizeAadhaar(value);
+  } catch (err) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: err instanceof Error ? err.message : 'Invalid Aadhaar number' });
+    return z.NEVER;
+  }
+}));
+
+const optionalPan = z.preprocess(emptyToUndefined, z.string().trim().optional().transform((value, ctx) => {
+  if (value === undefined) return undefined;
+  try {
+    return normalizePan(value);
+  } catch (err) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: err instanceof Error ? err.message : 'Invalid PAN' });
+    return z.NEVER;
+  }
+}));
+
+const optionalBloodGroup = z.preprocess(emptyToUndefined, z.enum(BLOOD_GROUPS).optional());
+
+const dateString = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}, 'Enter a valid date (YYYY-MM-DD)');
+
+function profileView(employee: {
+  id: string;
+  employeeCode: string;
+  fullName: string;
+  email: string;
+  phone: string | null;
+  departmentId: string;
+  designationId: string | null;
+  reportingManagerId: string | null;
+  joiningDate: Date;
+  exitDate: Date | null;
+  status: string;
+  createdAt: Date;
+  qualification: string | null;
+  bloodGroup: string | null;
+  fatherNameEnc: string | null;
+  aadhaarEnc: string | null;
+  aadhaarLast4: string | null;
+  panEnc: string | null;
+  panLast4: string | null;
+  addressEnc: string | null;
+}) {
+  return {
+    id: employee.id,
+    employeeCode: employee.employeeCode,
+    fullName: employee.fullName,
+    email: employee.email,
+    phone: employee.phone,
+    departmentId: employee.departmentId,
+    designationId: employee.designationId,
+    reportingManagerId: employee.reportingManagerId,
+    joiningDate: employee.joiningDate,
+    exitDate: employee.exitDate,
+    status: employee.status,
+    createdAt: employee.createdAt,
+    qualification: employee.qualification,
+    bloodGroup: employee.bloodGroup,
+    fatherNameMasked: maskProtected(Boolean(employee.fatherNameEnc)),
+    aadhaarMasked: maskAadhaar(employee.aadhaarLast4),
+    panMasked: maskPan(employee.panLast4),
+    addressMasked: maskProtected(Boolean(employee.addressEnc)),
+    hasSensitive: {
+      fatherName: Boolean(employee.fatherNameEnc),
+      aadhaar: Boolean(employee.aadhaarEnc),
+      pan: Boolean(employee.panEnc),
+      address: Boolean(employee.addressEnc),
+    },
+  };
+}
+
+const profileSelect = {
+  id: true, employeeCode: true, fullName: true, email: true, phone: true,
+  departmentId: true, designationId: true, reportingManagerId: true,
+  joiningDate: true, exitDate: true, status: true, createdAt: true,
+  qualification: true, bloodGroup: true,
+  fatherNameEnc: true, aadhaarEnc: true, aadhaarLast4: true,
+  panEnc: true, panLast4: true, addressEnc: true,
+} as const;
+
+async function assertDesignationForDepartment(designationId: string, departmentId: string): Promise<void> {
+  const designation = await getPrisma().designation.findUnique({
+    where: { id: designationId },
+    select: { id: true, departmentId: true },
+  });
+  if (!designation) throw AppError.badRequest('Designation not found');
+  if (designation.departmentId && designation.departmentId !== departmentId) {
+    throw AppError.badRequest('Designation does not belong to the selected department');
+  }
+}
+
+function encryptedFieldChanged(existingEnc: string | null, nextValue: string): boolean {
+  if (!existingEnc) return true;
+  try {
+    return decryptField(existingEnc) !== nextValue;
+  } catch {
+    return true;
+  }
+}
+
 employeesRouter.get('/:id', asyncHandler(async (req, res) => {
   const employee = await getPrisma().employee.findFirst({
     where: { id: req.params.id, deletedAt: null },
-    select: {
-      id: true, employeeCode: true, fullName: true, email: true, phone: true,
-      departmentId: true, designationId: true, reportingManagerId: true,
-      joiningDate: true, exitDate: true, status: true, createdAt: true,
-    },
+    select: profileSelect,
   });
   if (!employee) throw AppError.notFound();
   assertEmployeeAccess(req.actor!, employee);
-  return res.json({ success: true, data: employee });
+  return res.json({ success: true, data: profileView(employee) });
 }));
 
 const createSchema = z.object({
-  employeeCode: z.string().min(2).max(40),
-  fullName: z.string().min(2).max(160),
-  email: z.string().email().max(200),
+  employeeCode: z.string().trim().min(2).max(40),
+  fullName: z.string().trim().min(2).max(160),
+  email: z.string().trim().email().max(200),
   departmentId: z.string().min(1),
-  joiningDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  designationId: optionalId,
+  joiningDate: dateString,
+  phone: optionalPhone,
+  fatherName: optionalText(2, 160),
+  aadhaar: optionalAadhaar,
+  pan: optionalPan,
+  address: optionalText(5, 500),
+  qualification: optionalText(1, 200),
+  bloodGroup: optionalBloodGroup,
+  emergencyContact: optionalText(5, 300),
 }).strict();
 
 employeesRouter.post(
@@ -68,22 +223,83 @@ employeesRouter.post(
     const prisma = getPrisma();
     const dept = await prisma.department.findUnique({ where: { id: body.departmentId }, select: { id: true } });
     if (!dept) throw AppError.badRequest('Department not found');
-    const employee = await prisma.employee.create({
-      data: {
-        employeeCode: body.employeeCode,
-        fullName: body.fullName,
-        email: body.email.toLowerCase().trim(),
-        departmentId: body.departmentId,
-        joiningDate: new Date(`${body.joiningDate}T00:00:00.000Z`),
-      },
-      select: { id: true, employeeCode: true, fullName: true, email: true, departmentId: true, status: true },
-    });
+    if (body.designationId) await assertDesignationForDepartment(body.designationId, body.departmentId);
+
+    const data: Prisma.EmployeeUncheckedCreateInput = {
+      employeeCode: body.employeeCode,
+      fullName: body.fullName,
+      email: body.email.toLowerCase(),
+      departmentId: body.departmentId,
+      joiningDate: new Date(`${body.joiningDate}T00:00:00.000Z`),
+    };
+    if (body.designationId) data.designationId = body.designationId;
+    if (body.phone) data.phone = body.phone;
+    if (body.qualification) data.qualification = body.qualification;
+    if (body.bloodGroup) data.bloodGroup = body.bloodGroup;
+    if (body.emergencyContact) data.emergencyContactEnc = encryptField(body.emergencyContact);
+    if (body.fatherName) data.fatherNameEnc = encryptField(body.fatherName);
+    if (body.aadhaar) {
+      data.aadhaarEnc = encryptField(body.aadhaar);
+      data.aadhaarLast4 = sensitiveLast4(body.aadhaar);
+      data.aadhaarHash = hmacField(body.aadhaar);
+    }
+    if (body.pan) {
+      data.panEnc = encryptField(body.pan);
+      data.panLast4 = sensitiveLast4(body.pan);
+      data.panHash = hmacField(body.pan);
+    }
+    if (body.address) data.addressEnc = encryptField(body.address);
+
+    const employee = await prisma.employee.create({ data, select: profileSelect });
+    const result = profileView(employee);
     await recordAudit(prisma, {
       actorUserId: req.actor!.userId, actorRole: 'HR', action: 'employee_created',
-      entityType: 'employee', entityId: employee.id, after: employee, ipAddress: req.ip, requestId: req.id,
+      entityType: 'employee', entityId: employee.id, after: result, ipAddress: req.ip, requestId: req.id,
     });
-    recordIdempotency(employee, req.path, req.header('idempotency-key')!);
-    return res.status(201).json({ success: true, data: employee });
+    recordIdempotency(result, req.path, req.header('idempotency-key')!);
+    return res.status(201).json({ success: true, data: result });
+  }),
+);
+
+const revealSchema = z.object({
+  fields: z.array(z.enum(SENSITIVE_EMPLOYEE_FIELDS)).min(1).max(SENSITIVE_EMPLOYEE_FIELDS.length)
+    .refine((fields) => new Set(fields).size === fields.length, 'Duplicate fields are not allowed'),
+}).strict();
+
+employeesRouter.post(
+  '/:id/reveal-sensitive',
+  requireMfaForPrivileged,
+  requirePermission('employee:read:all'),
+  validateBody(revealSchema),
+  asyncHandler(async (req, res) => {
+    const { fields } = req.body as z.infer<typeof revealSchema>;
+    const prisma = getPrisma();
+    const employee = await prisma.employee.findFirst({
+      where: { id: req.params.id, deletedAt: null },
+      select: {
+        id: true, departmentId: true, fatherNameEnc: true, aadhaarEnc: true,
+        panEnc: true, addressEnc: true,
+      },
+    });
+    if (!employee) throw AppError.notFound();
+    assertEmployeeAccess(req.actor!, employee);
+
+    const encryptedByField = {
+      fatherName: employee.fatherNameEnc,
+      aadhaar: employee.aadhaarEnc,
+      pan: employee.panEnc,
+      address: employee.addressEnc,
+    } as const;
+    const values: Partial<Record<(typeof SENSITIVE_EMPLOYEE_FIELDS)[number], string | null>> = {};
+    for (const field of fields) {
+      const encrypted = encryptedByField[field];
+      values[field] = encrypted ? decryptField(encrypted) : null;
+    }
+    await recordAudit(prisma, {
+      actorUserId: req.actor!.userId, actorRole: 'HR', action: 'employee_sensitive_revealed',
+      entityType: 'employee', entityId: employee.id, after: { fields }, ipAddress: req.ip, requestId: req.id,
+    });
+    return res.json({ success: true, data: values });
   }),
 );
 
@@ -118,12 +334,20 @@ employeesRouter.patch(
 
 const patchSchema = z.object({
   fullName: z.string().trim().min(2).max(160).optional(),
-  phone: z.string().trim().min(8).max(20).optional(),
-  designationId: z.string().min(1).nullable().optional(),
-  reportingManagerId: z.string().min(1).nullable().optional(),
-  shiftId: z.string().min(1).nullable().optional(),
-  emergencyContact: z.string().trim().min(5).max(300).optional(),
-}).strict().refine((v) => Object.keys(v).length > 0, 'No fields to update');
+  phone: optionalPhone,
+  departmentId: optionalId,
+  designationId: nullableId,
+  reportingManagerId: nullableId,
+  shiftId: nullableId,
+  joiningDate: dateString.optional(),
+  qualification: optionalText(1, 200),
+  bloodGroup: optionalBloodGroup,
+  emergencyContact: optionalText(5, 300),
+  fatherName: optionalText(2, 160),
+  aadhaar: optionalAadhaar,
+  pan: optionalPan,
+  address: optionalText(5, 500),
+}).strict().refine((value) => Object.keys(value).length > 0, 'No fields to update');
 
 employeesRouter.patch(
   '/:id',
@@ -135,41 +359,122 @@ employeesRouter.patch(
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof patchSchema>;
     const prisma = getPrisma();
-    const existing = await prisma.employee.findFirst({ where: { id: req.params.id, deletedAt: null } });
+    const existing = await prisma.employee.findFirst({
+      where: { id: req.params.id, deletedAt: null },
+      select: {
+        id: true, fullName: true, phone: true, departmentId: true, designationId: true,
+        reportingManagerId: true, shiftId: true, joiningDate: true, qualification: true,
+        bloodGroup: true, emergencyContactEnc: true, fatherNameEnc: true,
+        aadhaarEnc: true, panEnc: true, addressEnc: true,
+      },
+    });
     if (!existing) throw AppError.notFound();
-    const data: Record<string, unknown> = {};
+
+    const nextDepartmentId = body.departmentId ?? existing.departmentId;
+    if (body.departmentId && body.departmentId !== existing.departmentId) {
+      const dept = await prisma.department.findUnique({ where: { id: body.departmentId }, select: { id: true } });
+      if (!dept) throw AppError.badRequest('Department not found');
+    }
+    if (body.designationId) await assertDesignationForDepartment(body.designationId, nextDepartmentId);
+
+    const data: Prisma.EmployeeUncheckedUpdateInput = {};
     const changes: Array<{ field: string; oldValue: string | null; newValue: string | null }> = [];
-    for (const field of ['fullName', 'phone', 'designationId', 'reportingManagerId', 'shiftId'] as const) {
+
+    for (const field of ['fullName', 'phone', 'departmentId', 'designationId', 'reportingManagerId', 'shiftId', 'qualification', 'bloodGroup'] as const) {
       if (body[field] !== undefined && body[field] !== existing[field]) {
-        data[field] = body[field];
+        (data as Record<string, unknown>)[field] = body[field];
         changes.push({ field, oldValue: existing[field], newValue: body[field] ?? null });
       }
     }
-    if (body.emergencyContact !== undefined) {
-      data.emergencyContactEnc = encryptField(body.emergencyContact);
-      changes.push({ field: 'emergencyContact', oldValue: '[ENCRYPTED]', newValue: '[ENCRYPTED]' });
+    if (body.joiningDate !== undefined) {
+      const oldDate = existing.joiningDate.toISOString().slice(0, 10);
+      if (oldDate !== body.joiningDate) {
+        data.joiningDate = new Date(`${body.joiningDate}T00:00:00.000Z`);
+        changes.push({ field: 'joiningDate', oldValue: oldDate, newValue: body.joiningDate });
+      }
     }
+
+    const protectedChanges: Array<{
+      field: string; oldHasValue: boolean; apply: () => void;
+    }> = [];
+    if (body.emergencyContact && encryptedFieldChanged(existing.emergencyContactEnc, body.emergencyContact)) {
+      protectedChanges.push({
+        field: 'emergencyContact', oldHasValue: Boolean(existing.emergencyContactEnc),
+        apply: () => { data.emergencyContactEnc = encryptField(body.emergencyContact!); },
+      });
+    }
+    if (body.fatherName && encryptedFieldChanged(existing.fatherNameEnc, body.fatherName)) {
+      protectedChanges.push({
+        field: 'fatherName', oldHasValue: Boolean(existing.fatherNameEnc),
+        apply: () => { data.fatherNameEnc = encryptField(body.fatherName!); },
+      });
+    }
+    if (body.aadhaar && encryptedFieldChanged(existing.aadhaarEnc, body.aadhaar)) {
+      protectedChanges.push({
+        field: 'aadhaar', oldHasValue: Boolean(existing.aadhaarEnc),
+        apply: () => {
+          data.aadhaarEnc = encryptField(body.aadhaar!);
+          data.aadhaarLast4 = sensitiveLast4(body.aadhaar!);
+          data.aadhaarHash = hmacField(body.aadhaar!);
+        },
+      });
+    }
+    if (body.pan && encryptedFieldChanged(existing.panEnc, body.pan)) {
+      protectedChanges.push({
+        field: 'pan', oldHasValue: Boolean(existing.panEnc),
+        apply: () => {
+          data.panEnc = encryptField(body.pan!);
+          data.panLast4 = sensitiveLast4(body.pan!);
+          data.panHash = hmacField(body.pan!);
+        },
+      });
+    }
+    if (body.address && encryptedFieldChanged(existing.addressEnc, body.address)) {
+      protectedChanges.push({
+        field: 'address', oldHasValue: Boolean(existing.addressEnc),
+        apply: () => { data.addressEnc = encryptField(body.address!); },
+      });
+    }
+    for (const change of protectedChanges) {
+      change.apply();
+      changes.push({
+        field: change.field,
+        oldValue: change.oldHasValue ? '[PROTECTED]' : null,
+        newValue: '[PROTECTED]',
+      });
+    }
+
     if (!changes.length) throw AppError.badRequest('No changes detected');
+
     const result = await prisma.$transaction(async (tx) => {
-      const updated = await tx.employee.update({ where: { id: existing.id }, data, select: { id: true, fullName: true, status: true } });
+      const updated = await tx.employee.update({
+        where: { id: existing.id },
+        data,
+        select: profileSelect,
+      });
       await tx.employeeHistory.createMany({
-        data: changes.map((c) => ({ ...c, employeeId: existing.id, changedBy: req.actor!.userId })),
+        data: changes.map((change) => ({
+          ...change,
+          employeeId: existing.id,
+          changedBy: req.actor!.userId,
+        })),
       });
       return updated;
     });
+    const responseBody = profileView(result);
     await recordAudit(prisma, {
       actorUserId: req.actor!.userId, actorRole: 'HR', action: 'employee_updated',
       entityType: 'employee', entityId: existing.id,
-      before: Object.fromEntries(changes.map((c) => [c.field, c.oldValue])),
-      after: Object.fromEntries(changes.map((c) => [c.field, c.newValue])),
+      before: Object.fromEntries(changes.map((change) => [change.field, change.oldValue])),
+      after: Object.fromEntries(changes.map((change) => [change.field, change.newValue])),
       ipAddress: req.ip, requestId: req.id,
     });
-    recordIdempotency(result, req.path, req.header('idempotency-key')!);
-    return res.json({ success: true, data: result });
+    recordIdempotency(responseBody, req.path, req.header('idempotency-key')!);
+    return res.json({ success: true, data: responseBody });
   }),
 );
 
-const deactivateSchema = z.object({ exitDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).strict();
+const deactivateSchema = z.object({ exitDate: dateString.optional() }).strict();
 employeesRouter.post(
   '/:id/deactivate',
   requireMfaForPrivileged,
@@ -229,34 +534,117 @@ employeesRouter.get('/:id/history', asyncHandler(async (req, res) => {
 }));
 
 const presignSchema = z.object({
-  kind: z.string().trim().min(2).max(60),
-  mimeType: z.string().min(5).max(120),
+  kind: z.enum(DOCUMENT_KINDS),
+  mimeType: z.string().trim().min(5).max(120),
   sizeBytes: z.number().int().positive().max(MAX_DOCUMENT_BYTES),
 }).strict();
 
-employeesRouter.post('/:id/documents/presign', validateBody(presignSchema), asyncHandler(async (req, res) => {
-  const body = req.body as z.infer<typeof presignSchema>;
-  if (!isS3Configured()) throw AppError.serviceUnavailable('Private document storage is not configured');
-  const employee = await getPrisma().employee.findFirst({
-    where: { id: req.params.id, deletedAt: null },
-    select: { id: true, departmentId: true },
-  });
-  if (!employee) throw AppError.notFound();
-  assertEmployeeAccess(req.actor!, employee);
-  const s3Key = buildDocumentKey(employee.id, body.mimeType);
-  const signed = await presignDocumentUpload(s3Key, body.mimeType);
-  return res.json({ success: true, data: { s3Key, ...signed } });
-}));
+const blobUploadPayloadSchema = presignSchema.extend({ storageKey: z.string().min(10).max(300) }).strict();
 
-const docCreateSchema = presignSchema.extend({ s3Key: z.string().min(10).max(300) });
+employeesRouter.post(
+  '/:id/documents/presign',
+  requireMfaForPrivileged,
+  requirePermission('employee:write'),
+  validateBody(presignSchema),
+  asyncHandler(async (req, res) => {
+    const body = req.body as z.infer<typeof presignSchema>;
+    if (!isAllowedMimeForKind(body.kind, body.mimeType)) {
+      throw AppError.badRequest('Unsupported document type for this category');
+    }
+    const provider = getDocumentStorageProvider();
+    if (!provider) throw AppError.serviceUnavailable('Private document storage is not configured');
+    const employee = await getPrisma().employee.findFirst({
+      where: { id: req.params.id, deletedAt: null },
+      select: { id: true, departmentId: true },
+    });
+    if (!employee) throw AppError.notFound();
+    assertEmployeeAccess(req.actor!, employee);
+    const storageKey = buildStorageKey(employee.id, body.mimeType);
+    if (provider === 'vercel_blob') {
+      return res.json({
+        success: true,
+        data: {
+          provider,
+          storageKey,
+          handleUploadPath: `/employees/${employee.id}/documents/blob-upload`,
+          expiresInSeconds: 120,
+          maxBytes: MAX_DOCUMENT_BYTES,
+        },
+      });
+    }
+    const signed = await presignStorageUpload(provider, storageKey, body.mimeType, body.sizeBytes);
+    return res.json({ success: true, data: { provider, storageKey, ...signed } });
+  }),
+);
+
+employeesRouter.post(
+  '/:id/documents/blob-upload',
+  requireMfaForPrivileged,
+  requirePermission('employee:write'),
+  asyncHandler(async (req, res) => {
+    if (getDocumentStorageProvider() !== 'vercel_blob') {
+      throw AppError.serviceUnavailable('Private document storage is not configured');
+    }
+    const employee = await getPrisma().employee.findFirst({
+      where: { id: req.params.id, deletedAt: null },
+      select: { id: true, departmentId: true },
+    });
+    if (!employee) throw AppError.notFound();
+    assertEmployeeAccess(req.actor!, employee);
+
+    const result = await handleUpload({
+      request: req as unknown as Request,
+      body: req.body as HandleUploadBody,
+      onBeforeGenerateToken: async (pathname, clientPayload) => {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(clientPayload ?? '{}');
+        } catch {
+          throw AppError.badRequest('Invalid upload payload');
+        }
+        const parsed = blobUploadPayloadSchema.safeParse(payload);
+        if (!parsed.success) throw AppError.badRequest('Invalid upload metadata');
+        const { kind, mimeType, sizeBytes, storageKey } = parsed.data;
+        if (!isAllowedMimeForKind(kind, mimeType)) {
+          throw AppError.badRequest('Unsupported document type for this category');
+        }
+        if (pathname !== storageKey) throw AppError.badRequest('Upload key mismatch');
+        assertDocumentKeyForEmployee(storageKey, employee.id, mimeType);
+        return {
+          allowedContentTypes: [mimeType],
+          maximumSizeInBytes: sizeBytes,
+          addRandomSuffix: false,
+          allowOverwrite: false,
+          validUntil: Date.now() + 120_000,
+        };
+      },
+    });
+    return res.json(result);
+  }),
+);
+
+const docCreateSchema = presignSchema.extend({
+  provider: z.enum(['s3', 'vercel_blob']).optional(),
+  storageKey: z.string().min(10).max(300),
+  originalName: z.string().trim().min(1).max(180).optional(),
+}).strict();
 
 employeesRouter.post(
   '/:id/documents',
+  requireMfaForPrivileged,
+  requirePermission('employee:write'),
   requireIdempotency,
   checkIdempotency,
   validateBody(docCreateSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof docCreateSchema>;
+    if (!isAllowedMimeForKind(body.kind, body.mimeType)) {
+      throw AppError.badRequest('Unsupported document type for this category');
+    }
+    const provider: DocumentStorageProvider | null = body.provider ?? getDocumentStorageProvider();
+    if (!provider || !isDocumentStorageConfiguredFor(provider)) {
+      throw AppError.serviceUnavailable('Private document storage is not configured');
+    }
     const prisma = getPrisma();
     const employee = await prisma.employee.findFirst({
       where: { id: req.params.id, deletedAt: null },
@@ -264,39 +652,124 @@ employeesRouter.post(
     });
     if (!employee) throw AppError.notFound();
     assertEmployeeAccess(req.actor!, employee);
-    await verifyUploadedDocument(body.s3Key, body.sizeBytes);
+    await verifyUploadedStorageDocument(provider, body.storageKey, employee.id, body.sizeBytes, body.mimeType);
+
     const doc = await prisma.document.create({
       data: {
-        employeeId: employee.id, kind: body.kind, s3Key: body.s3Key,
+        employeeId: employee.id, kind: body.kind, s3Key: body.storageKey,
+        storageProvider: provider, originalName: body.originalName ?? null,
         mimeType: body.mimeType, sizeBytes: body.sizeBytes, uploadedBy: req.actor!.userId,
       },
-      select: { id: true, employeeId: true, kind: true, mimeType: true, sizeBytes: true, uploadedAt: true },
+      select: {
+        id: true, employeeId: true, kind: true, storageProvider: true, originalName: true,
+        mimeType: true, sizeBytes: true, uploadedAt: true,
+      },
     });
+
+    if (body.kind === 'PROFILE_PHOTO') {
+      const oldPhotos = await prisma.document.findMany({
+        where: { employeeId: employee.id, kind: 'PROFILE_PHOTO', id: { not: doc.id } },
+        select: { id: true, s3Key: true, storageProvider: true },
+      });
+      for (const old of oldPhotos) {
+        try {
+          await deleteStorageDocument(old.storageProvider, old.s3Key);
+        } catch (err) {
+          logger.warn({ err, documentId: old.id }, 'Old profile photo storage cleanup failed');
+        }
+      }
+      if (oldPhotos.length) {
+        await prisma.document.deleteMany({ where: { id: { in: oldPhotos.map((old) => old.id) } } });
+      }
+    }
+
+    const result = {
+      id: doc.id, employeeId: doc.employeeId, kind: doc.kind, provider: doc.storageProvider,
+      originalName: doc.originalName, mimeType: doc.mimeType, sizeBytes: doc.sizeBytes, uploadedAt: doc.uploadedAt,
+    };
     await recordAudit(prisma, {
       actorUserId: req.actor!.userId, actorRole: 'HR', action: 'document_uploaded',
-      entityType: 'document', entityId: doc.id, after: doc, ipAddress: req.ip, requestId: req.id,
+      entityType: 'document', entityId: doc.id, after: result, ipAddress: req.ip, requestId: req.id,
     });
-    recordIdempotency(doc, req.path, req.header('idempotency-key')!);
-    return res.status(201).json({ success: true, data: doc });
+    recordIdempotency(result, req.path, req.header('idempotency-key')!);
+    return res.status(201).json({ success: true, data: result });
   }),
 );
 
-employeesRouter.get('/:id/documents', asyncHandler(async (req, res) => {
-  if (!isS3Configured()) throw AppError.serviceUnavailable('Private document storage is not configured');
-  const employee = await getPrisma().employee.findFirst({
-    where: { id: req.params.id, deletedAt: null },
-    select: { id: true, departmentId: true },
-  });
-  if (!employee) throw AppError.notFound();
-  assertEmployeeAccess(req.actor!, employee);
-  const docs = await getPrisma().document.findMany({
-    where: { employeeId: employee.id },
-    orderBy: { uploadedAt: 'desc' },
-    select: { id: true, kind: true, s3Key: true, mimeType: true, sizeBytes: true, uploadedAt: true },
-  });
-  const rows = await Promise.all(docs.map(async (d) => ({
-    id: d.id, kind: d.kind, mimeType: d.mimeType, sizeBytes: d.sizeBytes,
-    uploadedAt: d.uploadedAt, ...(await presignDocumentDownload(d.s3Key)),
-  })));
-  return res.json({ success: true, data: rows });
-}));
+employeesRouter.get(
+  '/:id/documents',
+  requireMfaForPrivileged,
+  requirePermission('employee:read:all'),
+  asyncHandler(async (req, res) => {
+    if (!isDocumentStorageConfigured()) throw AppError.serviceUnavailable('Private document storage is not configured');
+    const prisma = getPrisma();
+    const employee = await prisma.employee.findFirst({
+      where: { id: req.params.id, deletedAt: null },
+      select: { id: true, departmentId: true },
+    });
+    if (!employee) throw AppError.notFound();
+    assertEmployeeAccess(req.actor!, employee);
+    const docs = await prisma.document.findMany({
+      where: { employeeId: employee.id },
+      orderBy: { uploadedAt: 'desc' },
+      select: {
+        id: true, kind: true, s3Key: true, storageProvider: true, originalName: true,
+        mimeType: true, sizeBytes: true, uploadedAt: true,
+      },
+    });
+    const rows = await Promise.all(docs.map(async (doc) => {
+      if (!isDocumentStorageConfiguredFor(doc.storageProvider)) {
+        throw AppError.serviceUnavailable('Private document storage is not configured');
+      }
+      const signed = await presignStorageDownload(doc.storageProvider, doc.s3Key);
+      return {
+        id: doc.id, kind: doc.kind, originalName: doc.originalName, mimeType: doc.mimeType,
+        sizeBytes: doc.sizeBytes, uploadedAt: doc.uploadedAt, ...signed,
+      };
+    }));
+    await recordAudit(prisma, {
+      actorUserId: req.actor!.userId, actorRole: 'HR', action: 'employee_documents_listed',
+      entityType: 'employee', entityId: employee.id,
+      after: { count: rows.length, kinds: rows.map((row) => row.kind) },
+      ipAddress: req.ip, requestId: req.id,
+    });
+    return res.json({ success: true, data: rows });
+  }),
+);
+
+employeesRouter.delete(
+  '/:id/documents/:docId',
+  requireMfaForPrivileged,
+  requirePermission('employee:write'),
+  requireIdempotency,
+  checkIdempotency,
+  asyncHandler(async (req, res) => {
+    const prisma = getPrisma();
+    const employee = await prisma.employee.findFirst({
+      where: { id: req.params.id, deletedAt: null },
+      select: { id: true, departmentId: true },
+    });
+    if (!employee) throw AppError.notFound();
+    assertEmployeeAccess(req.actor!, employee);
+    const doc = await prisma.document.findFirst({
+      where: { id: req.params.docId, employeeId: employee.id },
+      select: { id: true, kind: true, s3Key: true, storageProvider: true, mimeType: true, originalName: true },
+    });
+    if (!doc) throw AppError.notFound();
+    try {
+      await deleteStorageDocument(doc.storageProvider, doc.s3Key);
+    } catch (err) {
+      logger.warn({ err, documentId: doc.id }, 'Document storage deletion failed; removing metadata');
+    }
+    await prisma.document.delete({ where: { id: doc.id } });
+    const result = { id: doc.id, deleted: true };
+    await recordAudit(prisma, {
+      actorUserId: req.actor!.userId, actorRole: 'HR', action: 'document_deleted',
+      entityType: 'document', entityId: doc.id,
+      before: { kind: doc.kind, mimeType: doc.mimeType, originalName: doc.originalName },
+      ipAddress: req.ip, requestId: req.id,
+    });
+    recordIdempotency(result, req.path, req.header('idempotency-key')!);
+    return res.json({ success: true, data: result });
+  }),
+);

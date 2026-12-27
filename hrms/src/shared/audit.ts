@@ -5,7 +5,10 @@ import { logger } from './logger.js';
 const SENSITIVE_KEYS = new Set([
   'password', 'passwordhash', 'currentpassword', 'newpassword', 'secret',
   'mfasecret', 'mfasecretenc', 'token', 'csrftoken', 'authorization', 'cookie',
-  'fieldencryptionkey', 'aadhaar', 'pan', 'bankaccount', 'salary',
+  'fieldencryptionkey', 'aadhaar', 'aadhaarenc', 'aadhaarhash', 'aadhaarlast4',
+  'pan', 'panenc', 'panhash', 'panlast4', 'fathername', 'fathernameenc',
+  'address', 'addressenc', 'phone', 'emergencycontact', 'emergencycontactenc',
+  'bankaccount', 'salary',
 ]);
 
 /** Strip sensitive keys recursively before writing audit diffs. */

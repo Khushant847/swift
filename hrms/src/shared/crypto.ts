@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { env, isProd } from './config.js';
 
@@ -65,4 +65,6 @@ export function decryptField(payload: string): string {
 }
 
 export const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
+/** Keyed hash for equality/dedupe checks on encrypted identifiers (Aadhaar/PAN). */
+export const hmacField = (value: string) => createHmac('sha256', fieldKey()).update(value).digest('hex');
 export const randomToken = (bytes = 32) => randomBytes(bytes).toString('base64url');

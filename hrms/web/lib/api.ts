@@ -1,7 +1,7 @@
 import type { ApiResult } from './types';
 
 // Same-origin under /workforce; Next.js rewrites /workforce/api/* to the HRMS API.
-const API_BASE = (process.env.NEXT_PUBLIC_HRMS_API_URL || '/workforce').replace(/\/+$/, '');
+export const API_BASE = (process.env.NEXT_PUBLIC_HRMS_API_URL || '/workforce').replace(/\/+$/, '');
 
 export class HrmsApiError extends Error {
   status: number;
@@ -13,10 +13,24 @@ export class HrmsApiError extends Error {
   }
 }
 
-function csrfToken(): string | null {
+export function csrfToken(): string | null {
   if (typeof document === 'undefined') return null;
   const match = document.cookie.match(/(?:^|;\s*)swift_hrms_csrf=([^;]+)/);
   return match ? decodeURIComponent(match[1]!) : null;
+}
+
+function describeError(body: ApiResult<unknown> | null): string {
+  const base = body?.error || 'Request failed';
+  if (body?.code !== 'VALIDATION_ERROR' || !body.details || typeof body.details !== 'object') return base;
+  const parts: string[] = [];
+  for (const [field, messages] of Object.entries(body.details as Record<string, unknown>)) {
+    if (Array.isArray(messages)) {
+      for (const message of messages) {
+        if (typeof message === 'string') parts.push(`${field}: ${message}`);
+      }
+    }
+  }
+  return parts.length ? `${base} — ${parts.slice(0, 3).join('; ')}` : base;
 }
 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -43,7 +57,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     throw new HrmsApiError(res.status, 'Unexpected server response', 'BAD_RESPONSE');
   }
   if (!res.ok || !body?.success) {
-    throw new HrmsApiError(res.status, body?.error || 'Request failed', body?.code);
+    throw new HrmsApiError(res.status, describeError(body), body?.code);
   }
   return body.data;
 }

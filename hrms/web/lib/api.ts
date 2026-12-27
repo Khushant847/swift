@@ -25,8 +25,10 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     const token = csrfToken();
-    if (!token) throw new HrmsApiError(403, 'CSRF token missing. Please refresh and sign in again.', 'CSRF_MISSING');
-    headers.set('x-csrf-token', token);
+    // Pre-auth calls (login, MFA verify, password reset) happen before a session/CSRF
+    // cookie exists. Send the header when present; the API enforces CSRF server-side
+    // for every authenticated state-changing request.
+    if (token) headers.set('x-csrf-token', token);
   }
   const res = await fetch(`${API_BASE}/api/v1${path}`, {
     ...init,

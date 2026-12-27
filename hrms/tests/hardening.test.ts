@@ -58,6 +58,13 @@ test('workers register an error listener so Redis/connection errors cannot crash
   assert.doesNotMatch(workersSource, /getRedis\(\)/);
 });
 
+test('pre-auth web API calls do not fail when no CSRF cookie exists yet', () => {
+  const apiSource = readFileSync(join(root, 'web/lib/api.ts'), 'utf8');
+  assert.doesNotMatch(apiSource, /CSRF_MISSING/);
+  assert.doesNotMatch(apiSource, /if \(!token\) throw/);
+  assert.match(apiSource, /if \(token\) headers\.set\('x-csrf-token', token\)/);
+});
+
 test('load-smoke summarize computes percentiles, error rate and status histogram', () => {
   assert.equal(percentile([], 95), 0);
   assert.equal(percentile([10, 20, 30, 40], 50), 20);

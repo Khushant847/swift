@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HrmsApiError, isMfaError } from '../web/lib/api.js';
+import { conflictMessageForFields } from '../src/shared/errors.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (rel: string) => readFileSync(join(root, rel), 'utf8').replace(/\r\n/g, '\n');
@@ -23,6 +24,35 @@ test('isMfaError recognises MFA_SETUP_REQUIRED and never broad errors', () => {
   assert.equal(isMfaError(new HrmsApiError(500, 'Internal error')), false);
   assert.equal(isMfaError(new Error('Complete MFA setup before privileged actions')), false);
   assert.equal(isMfaError(null), false);
+});
+
+test('conflictMessageForFields maps unique targets to specific safe messages', () => {
+  const messages = {
+    panHash: 'PAN is already linked to another employee.',
+    aadhaarHash: 'Aadhaar number is already linked to another employee.',
+    email: 'Email is already used by another employee.',
+    employeeCode: 'Employee code already exists. Choose a different employee code.',
+  };
+  assert.equal(conflictMessageForFields(['panHash'], messages), messages.panHash);
+  assert.equal(conflictMessageForFields(['aadhaarHash'], messages), messages.aadhaarHash);
+  assert.equal(conflictMessageForFields('email', messages), messages.email);
+  assert.equal(conflictMessageForFields('Employee_employeeCode_key', messages), messages.employeeCode);
+  assert.equal(conflictMessageForFields(['somethingElse'], messages), 'Record already exists');
+  assert.equal(conflictMessageForFields(undefined, messages), 'Record already exists');
+});
+
+test('employee write routes return field-specific conflict messages and onboarding shows inline errors', () => {
+  const apiSrc = read('src/api/routes/employees.routes.ts');
+  assert.match(apiSrc, /conflictMessageForFields\(target, EMPLOYEE_UNIQUE_CONFLICTS\)/);
+  assert.match(apiSrc, /panHash: 'PAN is already linked to another employee\.'/);
+  assert.match(apiSrc, /aadhaarHash: 'Aadhaar number is already linked to another employee\.'/);
+  assert.match(apiSrc, /prisma\.employee\.create\(\{ data, select: profileSelect \}\)\.catch/);
+  assert.match(apiSrc, /\$transaction\([\s\S]*?\)\.catch\(\(err: unknown\)/);
+
+  const uiSrc = read('web/app/employees/page.tsx');
+  assert.match(uiSrc, /setOnboardError\(toUiError\(err, 'Create failed'\)\)/);
+  assert.match(uiSrc, /onboardError \? <div className="sm:col-span-2 lg:col-span-3"><ErrorNotice message=\{onboardError\.message\} mfa=\{onboardError\.mfa\} \/><\/div>/);
+  assert.match(uiSrc, /quickAddError \? <div className="mt-3"><ErrorNotice message=\{quickAddError\.message\} mfa=\{quickAddError\.mfa\} \/><\/div>/);
 });
 
 test('Admin page loads organization data independently from MFA-gated audit logs and grants', () => {

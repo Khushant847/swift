@@ -1,9 +1,9 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
 import { getPrisma } from '../../shared/prisma.js';
-import { AppError, asyncHandler } from '../../shared/errors.js';
+import { AppError, asyncHandler, conflictMessageForFields } from '../../shared/errors.js';
 import { assertEmployeeAccess, employeeScopeWhere } from '../../shared/rbac.js';
 import { recordAudit } from '../../shared/audit.js';
 import { logger } from '../../shared/logger.js';
@@ -164,6 +164,24 @@ const profileSelect = {
   panEnc: true, panLast4: true, addressEnc: true,
 } as const;
 
+const EMPLOYEE_UNIQUE_CONFLICTS: Record<string, string> = {
+  employeeCode: 'Employee code already exists. Choose a different employee code.',
+  email: 'Email is already used by another employee.',
+  aadhaarHash: 'Aadhaar number is already linked to another employee.',
+  panHash: 'PAN is already linked to another employee.',
+  deviceUserId: 'Device user ID is already assigned to another employee.',
+  userId: 'User account is already linked to another employee.',
+};
+
+/** Converts employee unique-constraint failures into clear, non-PII conflict messages. */
+function employeeWriteError(err: unknown): unknown {
+  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+    const target = (err.meta as { target?: unknown } | undefined)?.target;
+    return AppError.conflict(conflictMessageForFields(target, EMPLOYEE_UNIQUE_CONFLICTS));
+  }
+  return err;
+}
+
 async function assertDesignationForDepartment(designationId: string, departmentId: string): Promise<void> {
   const designation = await getPrisma().designation.findUnique({
     where: { id: designationId },
@@ -250,7 +268,9 @@ employeesRouter.post(
     }
     if (body.address) data.addressEnc = encryptField(body.address);
 
-    const employee = await prisma.employee.create({ data, select: profileSelect });
+    const employee = await prisma.employee.create({ data, select: profileSelect }).catch((err: unknown) => {
+      throw employeeWriteError(err);
+    });
     const result = profileView(employee);
     await recordAudit(prisma, {
       actorUserId: req.actor!.userId, actorRole: 'HR', action: 'employee_created',
@@ -460,6 +480,8 @@ employeesRouter.patch(
         })),
       });
       return updated;
+    }).catch((err: unknown) => {
+      throw employeeWriteError(err);
     });
     const responseBody = profileView(result);
     await recordAudit(prisma, {

@@ -141,6 +141,8 @@ export default function EmployeesPage() {
   const [departments, setDepartments] = useState<Department[]>([]);
   const [designations, setDesignations] = useState<Designation[]>([]);
   const [error, setError] = useState<UiError | null>(null);
+  const [onboardError, setOnboardError] = useState<UiError | null>(null);
+  const [quickAddError, setQuickAddError] = useState<UiError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [newDeptName, setNewDeptName] = useState('');
@@ -235,6 +237,8 @@ export default function EmployeesPage() {
     e.preventDefault();
     setBusy(true);
     setError(null);
+    setOnboardError(null);
+    setQuickAddError(null);
     setNotice(null);
     try {
       const payload: Record<string, string> = {
@@ -264,11 +268,12 @@ export default function EmployeesPage() {
         body: JSON.stringify(payload),
       });
       setForm((f) => ({ ...EMPTY_ONBOARD, departmentId: f.departmentId || departments[0]?.id || '' }));
+      setOnboardError(null);
       setNotice(`${created.fullName} created. Upload profile photo and qualification documents below.`);
       await load();
       await openEmployee(created.id);
     } catch (err) {
-      setError(toUiError(err, 'Create failed'));
+      setOnboardError(toUiError(err, 'Create failed'));
     } finally {
       setBusy(false);
     }
@@ -279,6 +284,7 @@ export default function EmployeesPage() {
     if (name.length < 2) return;
     setOrgBusy('department');
     setError(null);
+    setQuickAddError(null);
     setNotice(null);
     try {
       const dept = await apiFetch<Department>('/departments', {
@@ -292,9 +298,10 @@ export default function EmployeesPage() {
       });
       setNewDeptName('');
       setForm((f) => ({ ...f, departmentId: dept.id, designationId: '' }));
+      setQuickAddError(null);
       setNotice(`Department "${dept.name}" added and selected`);
     } catch (err) {
-      setError(toUiError(err, 'Department creation failed'));
+      setQuickAddError(toUiError(err, 'Department creation failed'));
     } finally {
       setOrgBusy(null);
     }
@@ -305,6 +312,7 @@ export default function EmployeesPage() {
     if (title.length < 2) return;
     setOrgBusy('designation');
     setError(null);
+    setQuickAddError(null);
     setNotice(null);
     try {
       const created = await apiFetch<Designation>('/designations', {
@@ -318,9 +326,10 @@ export default function EmployeesPage() {
       });
       setNewDesignationTitle('');
       setForm((f) => ({ ...f, designationId: created.id }));
+      setQuickAddError(null);
       setNotice(`Designation "${created.title}" added and selected`);
     } catch (err) {
-      setError(toUiError(err, 'Designation creation failed'));
+      setQuickAddError(toUiError(err, 'Designation creation failed'));
     } finally {
       setOrgBusy(null);
     }
@@ -723,11 +732,7 @@ export default function EmployeesPage() {
                 </p>
               </form>
             </div>
-            {error?.mfa ? (
-              <p className="mt-3 text-xs text-red-700">
-                MFA setup is required before adding options. <Link href="/security/mfa" className="font-semibold underline">Enable MFA</Link>, then try again.
-              </p>
-            ) : null}
+            {quickAddError ? <div className="mt-3"><ErrorNotice message={quickAddError.message} mfa={quickAddError.mfa} /></div> : null}
           </div>
           <form onSubmit={onCreate} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <label className="text-xs text-navy/60">Employee code *
@@ -781,6 +786,7 @@ export default function EmployeesPage() {
             <label className="text-xs text-navy/60 sm:col-span-2 lg:col-span-3">Emergency contact
               <input aria-label="Emergency contact" className="input mt-1" placeholder="Name and phone" value={form.emergencyContact} onChange={(e) => setForm({ ...form, emergencyContact: e.target.value })} />
             </label>
+            {onboardError ? <div className="sm:col-span-2 lg:col-span-3"><ErrorNotice message={onboardError.message} mfa={onboardError.mfa} /></div> : null}
             <div className="sm:col-span-2 lg:col-span-3">
               <button type="submit" disabled={busy || !departments.length} className="btn-primary">{busy ? 'Saving…' : 'Create employee'}</button>
             </div>

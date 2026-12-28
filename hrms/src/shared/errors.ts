@@ -39,6 +39,26 @@ export class AppError extends Error {
   }
 }
 
+/** Maps a Prisma unique-constraint target to a safe, field-specific user message. */
+export function conflictMessageForFields(
+  target: unknown,
+  messages: Record<string, string>,
+  fallback = 'Record already exists',
+): string {
+  const fields = Array.isArray(target)
+    ? target.map(String)
+    : typeof target === 'string'
+      ? [target]
+      : [];
+  for (const field of fields) {
+    if (messages[field]) return messages[field]!;
+    for (const [key, message] of Object.entries(messages)) {
+      if (field === `${key}_key` || field.endsWith(`_${key}_key`)) return message;
+    }
+  }
+  return fallback;
+}
+
 export const asyncHandler =
   (fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>) =>
   (req: Request, res: Response, next: NextFunction) => {
@@ -60,6 +80,8 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
   }
   if (err instanceof Prisma.PrismaClientKnownRequestError) {
     if (err.code === 'P2002') {
+      const meta = err.meta as { modelName?: unknown; target?: unknown } | undefined;
+      logger.warn({ requestId: req.id, prismaCode: err.code, model: meta?.modelName, target: meta?.target }, 'Unique constraint conflict');
       return res.status(409).json({ success: false, code: 'CONFLICT', error: 'Record already exists' });
     }
     if (err.code === 'P2025') {

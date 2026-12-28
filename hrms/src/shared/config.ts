@@ -40,7 +40,6 @@ const envSchema = z.object({
   BLOB_READ_WRITE_TOKEN: z.string().default(''),
   BLOB_STORE_ID: z.string().default(''),
   DOCUMENT_STORAGE_PROVIDER: z.enum(['', 'vercel_blob', 's3']).default(''),
-  HRMS_BIOMETRIC_ADAPTER: z.string().default('none'),
   MAIL_FROM: z.string().default('Swift Workforce <no-reply@swiftinstruments.co.in>'),
   SMTP_HOST: z.string().default(''),
   SMTP_PORT: z.coerce.number().int().positive().default(587),

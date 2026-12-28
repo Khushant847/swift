@@ -2,8 +2,7 @@ import type { Job } from 'bullmq';
 import { getPrisma } from '../shared/prisma.js';
 import { enqueueIdempotent, type QueueName } from '../shared/queues.js';
 import { logger } from '../shared/logger.js';
-import { finalizeAttendanceDay, syncDevicePunches } from '../shared/biometric/service.js';
-import { detectMissingPunches } from '../shared/attendance/service.js';
+import { scanAttendanceDeadlines } from '../shared/attendance/service.js';
 import { assertDateKey } from '../shared/time.js';
 import {
   detectOverdueTasks, generateRecurringTasks, scheduleDueSoonReminders,
@@ -13,8 +12,20 @@ import { generateReportExport } from '../shared/reports.js';
 import { deliverNotification, notificationEventSchema } from '../shared/notifications.js';
 
 export interface WorkerJobData {
-  idempotencyKey: string;
+  idempotencyKey?: string;
   payload?: Record<string, unknown>;
+}
+
+/**
+ * Jobs enqueued through `publishOutboxEvent` / the schedulers wrap their input in
+ * `{ idempotencyKey, payload }`. Older enqueue call sites stored flat fields at the
+ * top level, and jobs already in Redis keep that shape, so accept both.
+ */
+export function resolveJobPayload(job: Pick<Job<WorkerJobData>, 'data'>): Record<string, unknown> {
+  const data = (job.data ?? {}) as Record<string, unknown>;
+  const payload = data.payload;
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) return payload as Record<string, unknown>;
+  return data;
 }
 
 /**
@@ -23,61 +34,45 @@ export interface WorkerJobData {
  * logic is implemented in Phases 5–8.
  */
 export const jobHandlers: Record<QueueName, (job: Job<WorkerJobData>) => Promise<void>> = {
-  'biometric-sync': async (job) => {
-    const deviceId = job.data.payload?.deviceId;
-    if (typeof deviceId !== 'string' || !deviceId) {
-      throw new Error('biometric-sync requires payload.deviceId');
+  'attendance-deadline-scan': async (job) => {
+    const rawNow = resolveJobPayload(job).now;
+    let now: Date | undefined;
+    if (typeof rawNow === 'string') {
+      now = new Date(rawNow);
+      if (Number.isNaN(now.getTime())) throw new Error('attendance-deadline-scan payload.now must be an ISO timestamp');
     }
-    const result = await syncDevicePunches(deviceId);
-    logger.info({ jobId: job.id, queue: job.queueName, ...result }, 'Biometric sync job completed');
-  },
-  'attendance-finalize': async (job) => {
-    const { employeeId, dateKey } = job.data.payload ?? {};
-    if (typeof employeeId !== 'string' || typeof dateKey !== 'string') {
-      throw new Error('attendance-finalize requires payload.employeeId and payload.dateKey');
-    }
-    assertDateKey(dateKey);
-    await finalizeAttendanceDay(employeeId, dateKey);
-    logger.info({ jobId: job.id, queue: job.queueName, employeeId, dateKey }, 'Attendance finalize job completed');
-  },
-  'missing-punch-detect': async (job) => {
-    const dateKey = job.data.payload?.dateKey;
-    if (typeof dateKey !== 'string') {
-      throw new Error('missing-punch-detect requires payload.dateKey');
-    }
-    assertDateKey(dateKey);
-    const count = await detectMissingPunches(dateKey);
-    logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Missing punch detection completed');
+    const result = await scanAttendanceDeadlines(now ?? new Date());
+    logger.info({ jobId: job.id, queue: job.queueName, ...result }, 'Attendance deadline scan completed');
   },
   'recurring-task-generate': async (job) => {
-    const dateKey = job.data.payload?.dateKey;
+    const dateKey = resolveJobPayload(job).dateKey;
     if (typeof dateKey !== 'string') throw new Error('recurring-task-generate requires payload.dateKey');
     assertDateKey(dateKey);
     const count = await generateRecurringTasks(dateKey);
     logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Recurring task generation completed');
   },
   'task-reminders': async (job) => {
-    const dateKey = job.data.payload?.dateKey;
+    const dateKey = resolveJobPayload(job).dateKey;
     if (typeof dateKey !== 'string') throw new Error('task-reminders requires payload.dateKey');
     assertDateKey(dateKey);
     const count = await scheduleDueSoonReminders(dateKey);
     logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Task reminders scheduled');
   },
   'overdue-detect': async (job) => {
-    const dateKey = job.data.payload?.dateKey;
+    const dateKey = resolveJobPayload(job).dateKey;
     if (typeof dateKey !== 'string') throw new Error('overdue-detect requires payload.dateKey');
     assertDateKey(dateKey);
     const count = await detectOverdueTasks(dateKey);
     logger.info({ jobId: job.id, queue: job.queueName, dateKey, count }, 'Overdue detection completed');
   },
   'payroll-process': async (job) => {
-    const runId = job.data.payload?.runId;
+    const runId = resolveJobPayload(job).runId;
     if (typeof runId !== 'string' || !runId) throw new Error('payroll-process requires payload.runId');
     const count = await processPayrollRun(runId);
     logger.info({ jobId: job.id, queue: job.queueName, runId, count }, 'Payroll processing completed');
   },
   'report-generate': async (job) => {
-    const exportId = job.data.payload?.exportId;
+    const exportId = resolveJobPayload(job).exportId;
     if (typeof exportId !== 'string' || !exportId) {
       throw new Error('report-generate requires payload.exportId');
     }
@@ -85,7 +80,7 @@ export const jobHandlers: Record<QueueName, (job: Job<WorkerJobData>) => Promise
     logger.info({ jobId: job.id, queue: job.queueName, exportId, status: result.status }, 'Report generation completed');
   },
   'notification-deliver': async (job) => {
-    const input = notificationEventSchema.parse(job.data.payload);
+    const input = notificationEventSchema.parse(resolveJobPayload(job));
     const result = await deliverNotification(input.eventId, input);
     logger.info({ jobId: job.id, queue: job.queueName, eventId: result.eventId, inApp: result.inApp, email: result.email }, 'Notification delivery completed');
   },

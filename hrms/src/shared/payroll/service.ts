@@ -159,7 +159,10 @@ export async function createSalaryAdvance(input: z.infer<typeof salaryAdvanceSch
 }
 
 export async function enqueuePayrollProcess(runId: string) {
-  await enqueueIdempotent('payroll-process', `payroll-${runId}`, { runId });
+  await enqueueIdempotent('payroll-process', `payroll-${runId}`, {
+    idempotencyKey: `payroll-${runId}`,
+    payload: { runId },
+  });
 }
 
 /** HTTP trigger only creates a DRAFT run and enqueues work; never computes in the request. */
@@ -264,6 +267,13 @@ export async function processPayrollRun(runId: string): Promise<number> {
       _count: { _all: true },
     }),
   ]);
+
+  // Payroll consumes only approved/official attendance rows. Pending-correction
+  // placeholders (or legacy missing-punch rows) must be resolved by HR/Owner
+  // through the attendance approval workflow before payroll can be processed.
+  if (attendance.some((day) => day.status === 'PENDING_CORRECTION' || day.status === 'MISSING_PUNCH')) {
+    throw AppError.conflict('Attendance has pending corrections for this payroll period; resolve them before processing');
+  }
 
   const attendanceByEmp = new Map<string, Map<string, { status: string; overtimeMinutes: number }>>();
   for (const day of attendance) {

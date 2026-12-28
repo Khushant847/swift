@@ -13,7 +13,7 @@ export const notificationEventSchema = z.object({
   userId: z.string().min(1).max(64),
   title: z.string().min(1).max(120),
   body: z.string().min(1).max(400),
-  kind: z.enum(['GENERAL', 'REPORT_READY', 'TASK_REMINDER', 'LEAVE_UPDATE', 'PAYROLL_STATUS', 'SYSTEM']),
+  kind: z.enum(['GENERAL', 'REPORT_READY', 'TASK_REMINDER', 'LEAVE_UPDATE', 'PAYROLL_STATUS', 'ATTENDANCE_UPDATE', 'SYSTEM']),
 }).strict();
 
 export type NotificationEvent = z.infer<typeof notificationEventSchema>;
@@ -37,7 +37,10 @@ export async function enqueueNotification(raw: NotificationEvent): Promise<{ eve
   const user = await getPrisma().user.findUnique({ where: { id: input.userId }, select: { id: true } });
   if (!user) throw AppError.badRequest('Notification recipient not found');
   // Deterministic BullMQ jobId + unique DeliveryLog(eventId, channel) make retries safe.
-  await enqueueIdempotent('notification-deliver', sha256Hex(`notification:${input.eventId}`), input);
+  await enqueueIdempotent('notification-deliver', sha256Hex(`notification:${input.eventId}`), {
+    idempotencyKey: input.eventId,
+    payload: { ...input },
+  });
   return { eventId: input.eventId, queued: true };
 }
 

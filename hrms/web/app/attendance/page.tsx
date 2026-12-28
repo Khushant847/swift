@@ -4,12 +4,11 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/lib/auth';
 import { apiFetch, HrmsApiError } from '@/lib/api';
+import { uploadAttendanceEvidence } from '@/lib/upload';
 import { Shell } from '@/components/Shell';
 
-interface AttendanceDay {
-  id: string;
-  employeeId: string;
-  workDate: string;
+interface DayRecord {
+  attendanceDate: string;
   status: string;
   workedMinutes: number;
   overtimeMinutes: number;
@@ -18,62 +17,428 @@ interface AttendanceDay {
   firstInUtc: string | null;
   lastOutUtc: string | null;
 }
-interface Shift { id: string; name: string; startTime: string; endTime: string; graceMinutes: number; weeklyOffDays: number[] }
-interface Holiday { id: string; name: string; date: string; isPaid: boolean }
-interface Device { id: string; name: string; model: string | null; firmware: string | null; status: string; lastSyncAt: string | null }
-interface Correction {
-  id: string; status: string; reason: string; proposedJson: { dateKey?: string; status?: string };
-  attendanceDayId: string; createdAt: string;
+
+interface AttendanceWindow {
+  attendanceDate: string;
+  deadlineUtc: string;
+  remainingSeconds: number;
+  approaching: boolean;
 }
 
-const STATUSES = ['PRESENT', 'ABSENT', 'HALF_DAY', 'LATE', 'EARLY_DEPARTURE', 'WEEKLY_OFF', 'HOLIDAY', 'MISSING_PUNCH'];
+interface AttendanceRequestRow {
+  id: string;
+  employeeId: string;
+  requestType: string;
+  attendanceDate: string;
+  requestedCheckInUtc: string;
+  requestedCheckOutUtc: string;
+  reason: string;
+  attachmentDocumentId: string | null;
+  status: string;
+  computedStatus: string;
+  computedWorkedMinutes: number;
+  computedOvertimeMinutes: number;
+  windowDeadlineUtc: string;
+  submittedAt: string;
+  decidedBy: string | null;
+  decidedByRole: string | null;
+  decidedAt: string | null;
+  decisionReason: string | null;
+  payrollOverride: boolean;
+  payrollOverrideReason: string | null;
+  employee?: {
+    id: string;
+    employeeCode: string;
+    fullName: string;
+    departmentId: string;
+    department: { id: string; name: string } | null;
+  };
+  approver?: { id: string; fullName: string; email: string } | null;
+  submitter?: { id: string; fullName: string; email: string } | null;
+  hasAttachment?: boolean;
+  attachment?: { id: string; originalName: string | null; mimeType: string; sizeBytes: number; uploadedAt: string } | null;
+}
+
+interface EmployeeDashboard {
+  serverTime: string;
+  todayKey: string;
+  month: string;
+  employee: { id: string; employeeCode: string; fullName: string; status: string; department: { id: string; name: string } | null };
+  shiftConfigured: boolean;
+  today: DayRecord | null;
+  summary: {
+    byStatus: Record<string, number>;
+    presentDays: number;
+    halfDays: number;
+    absentDays: number;
+    leaveDays: number;
+    weeklyOffDays: number;
+    holidays: number;
+    workedMinutes: number;
+    overtimeMinutes: number;
+  };
+  requestCounts: { PENDING: number; APPROVED: number; REJECTED: number };
+  calendarDays: DayRecord[];
+  monthRequests: AttendanceRequestRow[];
+  recentRequests: AttendanceRequestRow[];
+  openWindows: AttendanceWindow[];
+  approachingWindow: AttendanceWindow | null;
+}
+
+interface HrDashboard {
+  serverTime: string;
+  todayKey: string;
+  counts: {
+    pending: number;
+    submittedToday: number;
+    approved: number;
+    rejected: number;
+    todayApproved: number;
+    todayRejected: number;
+    expiredWindows: number;
+  };
+  expiredWindowRange: { from: string; to: string };
+}
+
+interface RequestListResponse {
+  items: AttendanceRequestRow[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+}
+
+interface AuditRow {
+  id: string;
+  action: string;
+  actorRole: string;
+  actorUserId: string;
+  attendanceDate: string;
+  reason: string;
+  requestedTimes: { checkInUtc?: string; checkOutUtc?: string } | null;
+  approverUserId: string | null;
+  approverRole: string | null;
+  decisionAt: string | null;
+  rejectionReason: string | null;
+  originalValues: Record<string, unknown> | null;
+  updatedValues: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+interface Shift {
+  id: string;
+  name: string;
+  startTime: string;
+  endTime: string;
+  graceMinutes: number;
+  breakMinutes: number;
+  weeklyOffDays: number[];
+  effectiveFrom: string;
+  isActive: boolean;
+}
+
+interface Holiday { id: string; name: string; date: string; isPaid: boolean }
+interface Department { id: string; name: string }
+
+const REQUEST_TYPES = ['COMPLETE_ATTENDANCE', 'MISSED_CHECK_IN', 'MISSED_CHECK_OUT', 'ATTENDANCE_CORRECTION'] as const;
+const REQUEST_TYPE_LABEL: Record<string, string> = {
+  COMPLETE_ATTENDANCE: 'Complete Attendance Request',
+  MISSED_CHECK_IN: 'Missed Check-in',
+  MISSED_CHECK_OUT: 'Missed Check-out',
+  ATTENDANCE_CORRECTION: 'Attendance Correction',
+};
+const STATUS_LABEL: Record<string, string> = {
+  PRESENT: 'Present',
+  ABSENT: 'Absent',
+  HALF_DAY: 'Half Day',
+  LATE: 'Late',
+  EARLY_DEPARTURE: 'Early Departure',
+  LEAVE: 'Leave',
+  WEEKLY_OFF: 'Weekly Off',
+  HOLIDAY: 'Holiday',
+  MISSING_PUNCH: 'Missing Punch',
+  PENDING_CORRECTION: 'Pending Correction',
+  PENDING: 'Pending',
+  APPROVED: 'Approved',
+  REJECTED: 'Rejected',
+};
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const DAY_LABEL: Record<string, string> = {
+  PRESENT: 'Present', ABSENT: 'Absent', HALF_DAY: 'Half', LATE: 'Late',
+  EARLY_DEPARTURE: 'Early', LEAVE: 'Leave', WEEKLY_OFF: 'Off', HOLIDAY: 'Holiday',
+};
+
+function statusClass(status: string): string {
+  switch (status) {
+    case 'PRESENT': return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    case 'LATE':
+    case 'EARLY_DEPARTURE':
+    case 'HALF_DAY':
+    case 'PENDING': return 'bg-amber-50 text-amber-700 border-amber-200';
+    case 'ABSENT':
+    case 'REJECTED': return 'bg-red-50 text-red-700 border-red-200';
+    case 'APPROVED': return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    default: return 'bg-ice text-navy/70 border-navy/10';
+  }
+}
+
+function formatIstTime(iso: string | null): string {
+  if (!iso) return '—';
+  return new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(iso));
+}
+
+function formatIstDateTime(iso: string | null): string {
+  if (!iso) return '—';
+  return new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  }).format(new Date(iso));
+}
+
+function formatMinutes(minutes: number): string {
+  const h = Math.floor(minutes / 60);
+  const m = Math.round(minutes % 60);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+}
+
+function formatRemaining(deadlineUtc: string, nowMs: number): string {
+  const diff = new Date(deadlineUtc).getTime() - nowMs;
+  if (diff <= 0) return 'Closed';
+  const totalSeconds = Math.floor(diff / 1000);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+}
+
+function monthLabel(month: string): string {
+  const [y, m] = month.split('-').map(Number);
+  return new Intl.DateTimeFormat('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(Date.UTC(y ?? 2026, (m ?? 1) - 1, 1)));
+}
+
+function shiftMonth(month: string, delta: number): string {
+  const [y, m] = month.split('-').map(Number);
+  const d = new Date(Date.UTC(y ?? 2026, (m ?? 1) - 1 + delta, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
 
 export default function AttendancePage() {
   const { loading, user, grants } = useAuth();
   const router = useRouter();
-  const canWrite = grants.some((g) => g.role === 'HR_ADMIN' || g.role === 'SUPER_ADMIN');
-  const [days, setDays] = useState<AttendanceDay[]>([]);
+  const isHr = grants.some((g) => g.role === 'HR_ADMIN' || g.role === 'SUPER_ADMIN');
+  const isOwner = grants.some((g) => g.role === 'SUPER_ADMIN');
+  const hasEmployeeLink = Boolean(user?.employee?.id);
+
+  const [month, setMonth] = useState('');
+  const [selfData, setSelfData] = useState<EmployeeDashboard | null>(null);
+  const [hrData, setHrData] = useState<HrDashboard | null>(null);
   const [shifts, setShifts] = useState<Shift[]>([]);
   const [holidays, setHolidays] = useState<Holiday[]>([]);
-  const [devices, setDevices] = useState<Device[]>([]);
-  const [corrections, setCorrections] = useState<Correction[]>([]);
+  const [departments, setDepartments] = useState<Department[]>([]);
+  const [serverOffset, setServerOffset] = useState(0);
+  const [nowMs, setNowMs] = useState(Date.now());
+  const [reloadKey, setReloadKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [shiftForm, setShiftForm] = useState({ name: '', startTime: '09:00', endTime: '18:00', effectiveFrom: '' });
-  const [holidayForm, setHolidayForm] = useState({ name: '', date: '' });
-  const [deviceForm, setDeviceForm] = useState({ name: '', model: '', firmware: '' });
-  const [correctionForm, setCorrectionForm] = useState({
-    employeeId: '', dateKey: '', reason: '', status: 'PRESENT', workedMinutes: 480,
-  });
 
-  const load = useCallback(async () => {
-    try {
-      const [d, s, h, c] = await Promise.all([
-        apiFetch<AttendanceDay[]>('/attendance/days'),
-        apiFetch<Shift[]>('/attendance/shifts'),
-        apiFetch<Holiday[]>('/attendance/holidays'),
-        apiFetch<Correction[]>('/attendance/corrections'),
-      ]);
-      setDays(d);
-      setShifts(s);
-      setHolidays(h);
-      setCorrections(c);
-      if (canWrite) setDevices(await apiFetch<Device[]>('/attendance/devices'));
-      setError(null);
-    } catch (err) {
-      setError(err instanceof HrmsApiError ? err.message : 'Unable to load attendance');
-    }
-  }, [canWrite]);
+  const [form, setForm] = useState({
+    requestType: 'COMPLETE_ATTENDANCE', attendanceDate: '', checkInTime: '09:00', checkOutTime: '18:00', reason: '',
+  });
+  const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
+
+  const [listData, setListData] = useState<RequestListResponse | null>(null);
+  const [listPage, setListPage] = useState(1);
+  const [filterForm, setFilterForm] = useState({
+    employee: '', departmentId: '', date: '', from: '', to: '', type: '', status: '', approver: '',
+  });
+  const [appliedFilters, setAppliedFilters] = useState(filterForm);
+
+  const [reviewRequest, setReviewRequest] = useState<AttendanceRequestRow | null>(null);
+  const [decision, setDecision] = useState<'APPROVED' | 'REJECTED'>('APPROVED');
+  const [decisionReason, setDecisionReason] = useState('');
+  const [payrollOverride, setPayrollOverride] = useState(false);
+  const [payrollOverrideReason, setPayrollOverrideReason] = useState('');
+  const [auditLogs, setAuditLogs] = useState<AuditRow[] | null>(null);
+
+  const [shiftForm, setShiftForm] = useState({
+    name: '', startTime: '09:00', endTime: '18:00', graceMinutes: 15, breakMinutes: 60,
+    weeklyOffDays: [0] as number[], effectiveFrom: '',
+  });
+  const [holidayForm, setHolidayForm] = useState({ name: '', date: '', isPaid: true });
 
   useEffect(() => {
     if (!loading && !user) router.replace('/login');
   }, [loading, user, router]);
-  useEffect(() => {
-    if (!loading && user) void load();
-  }, [loading, user, load]);
 
-  async function post(path: string, body: unknown, okMessage: string) {
+  useEffect(() => {
+    if (!month) setMonth(new Date().toISOString().slice(0, 7));
+  }, [month]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const bump = useCallback(() => setReloadKey((k) => k + 1), []);
+
+  useEffect(() => {
+    if (loading || !user || !month) return;
+    let active = true;
+    (async () => {
+      try {
+        if (hasEmployeeLink) {
+          const data = await apiFetch<EmployeeDashboard>(`/attendance/me/dashboard?month=${month}`);
+          if (!active) return;
+          setSelfData(data);
+          setServerOffset(new Date(data.serverTime).getTime() - Date.now());
+          setForm((f) => (f.attendanceDate ? f : { ...f, attendanceDate: data.todayKey }));
+        } else {
+          setSelfData(null);
+        }
+        if (isHr) {
+          const [dashboard, shiftRows, holidayRows, deptRows] = await Promise.all([
+            apiFetch<HrDashboard>('/attendance/dashboard'),
+            apiFetch<Shift[]>('/attendance/shifts'),
+            apiFetch<Holiday[]>('/attendance/holidays'),
+            apiFetch<Department[]>('/departments'),
+          ]);
+          if (!active) return;
+          setHrData(dashboard);
+          setServerOffset(new Date(dashboard.serverTime).getTime() - Date.now());
+          setShifts(shiftRows);
+          setHolidays(holidayRows);
+          setDepartments(deptRows);
+        }
+        if (active) setError(null);
+      } catch (err) {
+        if (active) setError(err instanceof HrmsApiError ? err.message : 'Unable to load attendance');
+      }
+    })();
+    return () => { active = false; };
+  }, [loading, user, month, isHr, hasEmployeeLink, reloadKey]);
+
+  useEffect(() => {
+    if (loading || !user || !isHr) return;
+    let active = true;
+    const params = new URLSearchParams();
+    params.set('page', String(listPage));
+    params.set('limit', '20');
+    for (const [key, value] of Object.entries(appliedFilters)) {
+      if (value.trim()) params.set(key, value.trim());
+    }
+    apiFetch<RequestListResponse>(`/attendance/requests?${params.toString()}`)
+      .then((data) => { if (active) setListData(data); })
+      .catch((err) => {
+        if (active) setError(err instanceof HrmsApiError ? err.message : 'Unable to load attendance requests');
+      });
+    return () => { active = false; };
+  }, [loading, user, isHr, appliedFilters, listPage, reloadKey]);
+
+  const serverNowMs = nowMs + serverOffset;
+  const isApproaching = Boolean(
+    selfData && (
+      selfData.approachingWindow ||
+      selfData.openWindows.some((w) => new Date(w.deadlineUtc).getTime() - serverNowMs > 0 && new Date(w.deadlineUtc).getTime() - serverNowMs <= 12 * 3600_000)
+    ),
+  );
+
+  async function submitRequest(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      let attachmentDocumentId: string | undefined;
+      if (attachmentFile) {
+        const uploaded = await uploadAttendanceEvidence(attachmentFile);
+        attachmentDocumentId = uploaded.id;
+      }
+      await apiFetch('/attendance/requests', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({
+          requestType: form.requestType,
+          attendanceDate: form.attendanceDate,
+          checkInTime: form.checkInTime,
+          checkOutTime: form.checkOutTime,
+          reason: form.reason,
+          ...(attachmentDocumentId ? { attachmentDocumentId } : {}),
+        }),
+      });
+      setNotice('Attendance request submitted. It is pending HR/Owner approval; official attendance is not changed until approved.');
+      setForm((f) => ({ ...f, reason: '' }));
+      setAttachmentFile(null);
+      bump();
+    } catch (err) {
+      setError(err instanceof HrmsApiError ? err.message : 'Unable to submit attendance request');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitDecision(e: FormEvent) {
+    e.preventDefault();
+    if (!reviewRequest) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const body: Record<string, unknown> = { decision };
+      if (decisionReason.trim()) body.reason = decisionReason.trim();
+      if (decision === 'APPROVED' && payrollOverride) {
+        body.payrollOverride = true;
+        body.payrollOverrideReason = payrollOverrideReason.trim();
+      }
+      await apiFetch(`/attendance/requests/${reviewRequest.id}/decision`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify(body),
+      });
+      setNotice(`Request ${decision === 'APPROVED' ? 'approved' : 'rejected'}.`);
+      setReviewRequest(null);
+      setDecisionReason('');
+      setPayrollOverride(false);
+      setPayrollOverrideReason('');
+      setAuditLogs(null);
+      bump();
+    } catch (err) {
+      setError(err instanceof HrmsApiError ? err.message : 'Unable to record decision');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openAttachment(requestId: string) {
+    setError(null);
+    try {
+      const data = await apiFetch<{ downloadUrl: string }>(`/attendance/requests/${requestId}/attachment`);
+      window.open(data.downloadUrl, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      setError(err instanceof HrmsApiError ? err.message : 'Unable to open attachment');
+    }
+  }
+
+  async function loadAudit(requestId: string) {
+    setError(null);
+    try {
+      const rows = await apiFetch<AuditRow[]>(`/attendance/requests/${requestId}/audit-logs`);
+      setAuditLogs(rows);
+    } catch (err) {
+      setError(err instanceof HrmsApiError ? err.message : 'Unable to load audit log');
+    }
+  }
+
+  function openReview(row: AttendanceRequestRow) {
+    setReviewRequest(row);
+    setDecision('APPROVED');
+    setDecisionReason('');
+    setPayrollOverride(false);
+    setPayrollOverrideReason('');
+    setAuditLogs(null);
+  }
+
+  async function postConfig(path: string, body: unknown, okMessage: string) {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -84,7 +449,7 @@ export default function AttendancePage() {
         body: JSON.stringify(body),
       });
       setNotice(okMessage);
-      await load();
+      bump();
     } catch (err) {
       setError(err instanceof HrmsApiError ? err.message : 'Request failed');
     } finally {
@@ -92,37 +457,589 @@ export default function AttendancePage() {
     }
   }
 
-  async function onShift(e: FormEvent) {
+  async function onShiftSubmit(e: FormEvent) {
     e.preventDefault();
-    await post('/attendance/shifts', { ...shiftForm, graceMinutes: 15, breakMinutes: 60, weeklyOffDays: [0] }, 'Shift saved');
-    setShiftForm({ name: '', startTime: '09:00', endTime: '18:00', effectiveFrom: '' });
+    await postConfig('/attendance/shifts', {
+      ...shiftForm,
+      graceMinutes: Number(shiftForm.graceMinutes),
+      breakMinutes: Number(shiftForm.breakMinutes),
+      effectiveFrom: shiftForm.effectiveFrom || new Date().toISOString().slice(0, 10),
+    }, 'Shift saved');
   }
 
-  async function onHoliday(e: FormEvent) {
+  async function onHolidaySubmit(e: FormEvent) {
     e.preventDefault();
-    await post('/attendance/holidays', holidayForm, 'Holiday saved');
-    setHolidayForm({ name: '', date: '' });
+    await postConfig('/attendance/holidays', holidayForm, 'Holiday saved');
+    setHolidayForm({ name: '', date: '', isPaid: true });
   }
 
-  async function onDevice(e: FormEvent) {
+  function applyFilters(e: FormEvent) {
     e.preventDefault();
-    await post('/attendance/devices', deviceForm, 'Device registered (no protocol/SDK configured yet)');
-    setDeviceForm({ name: '', model: '', firmware: '' });
+    setListPage(1);
+    setAppliedFilters({ ...filterForm });
   }
 
-  async function onCorrection(e: FormEvent) {
-    e.preventDefault();
-    await post('/attendance/corrections', {
-      employeeId: correctionForm.employeeId || user?.employee?.id,
-      dateKey: correctionForm.dateKey,
-      reason: correctionForm.reason,
-      proposed: { status: correctionForm.status, workedMinutes: Number(correctionForm.workedMinutes), overtimeMinutes: 0 },
-    }, 'Correction request submitted for approval');
-    setCorrectionForm((f) => ({ ...f, dateKey: '', reason: '' }));
+  function resetFilters() {
+    const empty = { employee: '', departmentId: '', date: '', from: '', to: '', type: '', status: '', approver: '' };
+    setFilterForm(empty);
+    setAppliedFilters(empty);
+    setListPage(1);
   }
 
   if (loading || !user) {
     return <main className="flex min-h-screen items-center justify-center"><p role="status" className="text-sm text-navy/60">Loading…</p></main>;
+  }
+
+  const todayKeyForInput = selfData?.todayKey ?? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+  const calendarMap = new Map((selfData?.calendarDays ?? []).map((d) => [d.attendanceDate, d]));
+  const requestByDate = new Map<string, string>();
+  for (const req of selfData?.monthRequests ?? []) {
+    if (req.status === 'PENDING') requestByDate.set(req.attendanceDate, 'PENDING');
+  }
+
+  function renderSelfService() {
+    if (!selfData) return null;
+    const [calYear, calMonth] = month.split('-').map(Number);
+    const firstWeekday = new Date(Date.UTC(calYear ?? 2026, (calMonth ?? 1) - 1, 1)).getUTCDay();
+    const daysInMonth = new Date(Date.UTC(calYear ?? 2026, calMonth ?? 1, 0)).getUTCDate();
+    const cells: Array<number | null> = [
+      ...Array.from({ length: firstWeekday }, () => null),
+      ...Array.from({ length: daysInMonth }, (_, i) => i + 1),
+    ];
+    while (cells.length % 7 !== 0) cells.push(null);
+
+    return (
+      <div className="space-y-6">
+        {isApproaching ? (
+          <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            <strong>Submission window closing soon.</strong>{' '}
+            {selfData.openWindows
+              .filter((w) => {
+                const diff = new Date(w.deadlineUtc).getTime() - serverNowMs;
+                return diff > 0 && diff <= 12 * 3600_000;
+              })
+              .map((w) => `${w.attendanceDate} (${formatRemaining(w.deadlineUtc, serverNowMs)} left)`)
+              .join(', ') || 'Please submit pending attendance before the 48-hour window closes.'}
+          </div>
+        ) : null}
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="card p-4">
+            <p className="text-xs font-semibold uppercase tracking-wide text-navy/50">Today ({selfData.todayKey})</p>
+            {selfData.today ? (
+              <div className="mt-2 space-y-1 text-sm">
+                <span className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-semibold ${statusClass(selfData.today.status)}`}>
+                  {STATUS_LABEL[selfData.today.status] ?? selfData.today.status}
+                </span>
+                <p className="text-xs text-navy/60">In {formatIstTime(selfData.today.firstInUtc)} · Out {formatIstTime(selfData.today.lastOutUtc)} · {formatMinutes(selfData.today.workedMinutes)}</p>
+              </div>
+            ) : (
+              <p className="mt-2 text-xs text-navy/60">No approved attendance for today yet.</p>
+            )}
+          </div>
+          <div className="card p-4">
+            <p className="text-xs font-semibold uppercase tracking-wide text-navy/50">Pending requests</p>
+            <p className="mt-2 text-2xl font-bold text-amber-700">{selfData.requestCounts.PENDING}</p>
+          </div>
+          <div className="card p-4">
+            <p className="text-xs font-semibold uppercase tracking-wide text-navy/50">Approved</p>
+            <p className="mt-2 text-2xl font-bold text-emerald-700">{selfData.requestCounts.APPROVED}</p>
+          </div>
+          <div className="card p-4">
+            <p className="text-xs font-semibold uppercase tracking-wide text-navy/50">Rejected</p>
+            <p className="mt-2 text-2xl font-bold text-red-700">{selfData.requestCounts.REJECTED}</p>
+          </div>
+        </div>
+
+        {!selfData.shiftConfigured ? (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+            No active shift is configured for you. Attendance submission is disabled until HR configures an applicable shift.
+          </div>
+        ) : null}
+
+        <section className="card p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-navy">Month summary — {monthLabel(month)}</h2>
+              <p className="text-xs text-navy/60">{selfData.employee.fullName} ({selfData.employee.employeeCode}){selfData.employee.department ? ` · ${selfData.employee.department.name}` : ''}</p>
+            </div>
+            <div className="flex gap-2">
+              <button type="button" className="btn-secondary !px-3 !py-1.5 text-xs" onClick={() => setMonth(shiftMonth(month, -1))}>Prev</button>
+              <button type="button" className="btn-secondary !px-3 !py-1.5 text-xs" onClick={() => setMonth(shiftMonth(month, 1))}>Next</button>
+            </div>
+          </div>
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
+            {[
+              ['Present', selfData.summary.presentDays],
+              ['Half day', selfData.summary.halfDays],
+              ['Absent', selfData.summary.absentDays],
+              ['Leave', selfData.summary.leaveDays],
+              ['Weekly off', selfData.summary.weeklyOffDays],
+              ['Holiday', selfData.summary.holidays],
+              ['Worked', formatMinutes(selfData.summary.workedMinutes)],
+              ['Overtime', formatMinutes(selfData.summary.overtimeMinutes)],
+            ].map(([label, value]) => (
+              <div key={String(label)} className="rounded-lg bg-ice/60 px-3 py-2">
+                <p className="text-[11px] uppercase tracking-wide text-navy/50">{label}</p>
+                <p className="text-sm font-semibold text-navy">{value}</p>
+              </div>
+            ))}
+          </div>
+
+          {selfData.openWindows.length ? (
+            <div className="mt-5">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-navy/60">Open submission windows</h3>
+              <ul className="mt-2 space-y-2">
+                {selfData.openWindows.map((w) => {
+                  const remainingMs = new Date(w.deadlineUtc).getTime() - serverNowMs;
+                  const approaching = remainingMs > 0 && remainingMs <= 12 * 3600_000;
+                  return (
+                    <li key={w.attendanceDate} className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${approaching ? 'border-amber-300 bg-amber-50' : 'border-navy/10 bg-ice/60'}`}>
+                      <span>
+                        <strong>{w.attendanceDate}</strong> · deadline {formatIstDateTime(w.deadlineUtc)} IST ·{' '}
+                        <span className={remainingMs <= 0 ? 'font-semibold text-red-700' : approaching ? 'font-semibold text-amber-800' : 'font-semibold text-navy'}>
+                          {formatRemaining(w.deadlineUtc, serverNowMs)} left
+                        </span>
+                      </span>
+                      <button type="button" className="btn-secondary !px-2.5 !py-1 text-xs" onClick={() => setForm((f) => ({ ...f, attendanceDate: w.attendanceDate }))}>
+                        Use date
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : null}
+
+          <div className="mt-5">
+            <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-semibold uppercase text-navy/50">
+              {WEEKDAYS.map((d) => <div key={d} className="py-1">{d}</div>)}
+            </div>
+            <div className="grid grid-cols-7 gap-1">
+              {cells.map((day, index) => {
+                if (day === null) return <div key={`blank-${index}`} className="min-h-[54px] rounded-lg bg-ice/30" />;
+                const dateKey = `${month}-${String(day).padStart(2, '0')}`;
+                const record = calendarMap.get(dateKey);
+                const pendingReq = requestByDate.get(dateKey);
+                const isToday = dateKey === selfData.todayKey;
+                return (
+                  <div key={dateKey} className={`min-h-[54px] rounded-lg border p-1 text-left ${isToday ? 'border-medical bg-medical/5' : 'border-navy/10 bg-white'}`}>
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-navy">
+                      <span>{day}</span>
+                      {record?.overtimeMinutes ? <span className="text-[9px] text-medical">OT</span> : null}
+                    </div>
+                    {record ? (
+                      <span className={`mt-1 inline-block w-full truncate rounded px-1 py-0.5 text-[9px] font-semibold ${statusClass(record.status)}`}>
+                        {DAY_LABEL[record.status] ?? record.status}
+                      </span>
+                    ) : pendingReq ? (
+                      <span className="mt-1 inline-block w-full truncate rounded border border-amber-200 bg-amber-50 px-1 py-0.5 text-[9px] font-semibold text-amber-700">
+                        Pending
+                      </span>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        <section className="card p-5">
+          <h2 className="text-sm font-semibold text-navy">Submit attendance request</h2>
+          <p className="mt-1 text-xs text-navy/60">
+            Official attendance changes only after HR/Owner approval. Submission closes 48 hours after the applicable shift start (IST).
+            Attach evidence if you have it (PDF, JPG, PNG or DOCX, max 10 MB).
+          </p>
+          <form onSubmit={submitRequest} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <label className="text-xs font-semibold text-navy/70">
+              Request type
+              <select aria-label="Request type" className="input mt-1" value={form.requestType} onChange={(e) => setForm({ ...form, requestType: e.target.value })}>
+                {REQUEST_TYPES.map((t) => <option key={t} value={t}>{REQUEST_TYPE_LABEL[t]}</option>)}
+              </select>
+            </label>
+            <label className="text-xs font-semibold text-navy/70">
+              Attendance date
+              <input aria-label="Attendance date" type="date" required max={todayKeyForInput} className="input mt-1" value={form.attendanceDate} onChange={(e) => setForm({ ...form, attendanceDate: e.target.value })} />
+            </label>
+            <label className="text-xs font-semibold text-navy/70">
+              Check-in (IST)
+              <input aria-label="Check-in time" type="time" required className="input mt-1" value={form.checkInTime} onChange={(e) => setForm({ ...form, checkInTime: e.target.value })} />
+            </label>
+            <label className="text-xs font-semibold text-navy/70">
+              Check-out (IST)
+              <input aria-label="Check-out time" type="time" required className="input mt-1" value={form.checkOutTime} onChange={(e) => setForm({ ...form, checkOutTime: e.target.value })} />
+            </label>
+            <label className="text-xs font-semibold text-navy/70 sm:col-span-2">
+              Evidence attachment (optional)
+              <input
+                aria-label="Evidence attachment"
+                type="file"
+                accept=".pdf,.jpg,.jpeg,.png,.docx,application/pdf,image/jpeg,image/png,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                className="input mt-1"
+                onChange={(e) => setAttachmentFile(e.target.files?.[0] ?? null)}
+              />
+            </label>
+            <label className="text-xs font-semibold text-navy/70 sm:col-span-2 lg:col-span-3">
+              Reason (mandatory)
+              <textarea aria-label="Reason" required minLength={5} maxLength={500} rows={3} className="input mt-1" placeholder="Explain why this attendance request is needed" value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} />
+            </label>
+            <div className="sm:col-span-2 lg:col-span-3">
+              <button type="submit" disabled={busy || !selfData.shiftConfigured} className="btn-primary">
+                {busy ? 'Submitting…' : 'Submit request'}
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section className="card p-5">
+          <h2 className="text-sm font-semibold text-navy">My attendance requests</h2>
+          <p className="mt-1 text-xs text-navy/60">Pending, approved and rejected requests with rejection reasons.</p>
+          {selfData.recentRequests.length ? (
+            <div className="mt-3 max-h-[420px] space-y-2 overflow-y-auto pr-1">
+              {selfData.recentRequests.map((r) => (
+                <div key={r.id} className="rounded-lg border border-navy/10 p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-navy">
+                      {r.attendanceDate} · {REQUEST_TYPE_LABEL[r.requestType] ?? r.requestType}
+                    </span>
+                    <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusClass(r.status)}`}>
+                      {STATUS_LABEL[r.status] ?? r.status}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-navy/70">
+                    Requested: {formatIstTime(r.requestedCheckInUtc)}–{formatIstTime(r.requestedCheckOutUtc)} IST ·
+                    Computed: {STATUS_LABEL[r.computedStatus] ?? r.computedStatus} · {formatMinutes(r.computedWorkedMinutes)}
+                    {r.computedOvertimeMinutes ? ` (OT ${formatMinutes(r.computedOvertimeMinutes)})` : ''}
+                  </p>
+                  <p className="mt-1 text-navy/70">Reason: {r.reason}</p>
+                  {r.status === 'REJECTED' ? (
+                    <p className="mt-1 rounded bg-red-50 px-2 py-1 text-red-700">
+                      Rejection reason: {r.decisionReason || 'Not provided'}
+                      {r.decidedAt ? ` · ${formatIstDateTime(r.decidedAt)} IST` : ''}
+                    </p>
+                  ) : null}
+                  {r.status === 'APPROVED' ? (
+                    <p className="mt-1 text-emerald-700">
+                      Approved {r.decidedAt ? `on ${formatIstDateTime(r.decidedAt)} IST` : ''}
+                      {r.decisionReason ? ` — ${r.decisionReason}` : ''}
+                    </p>
+                  ) : null}
+                  <p className="mt-1 text-navy/50">
+                    Submitted {formatIstDateTime(r.submittedAt)} IST · Window deadline {formatIstDateTime(r.windowDeadlineUtc)} IST
+                    {r.attachmentDocumentId ? ' · Attachment included' : ''}
+                  </p>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="mt-3 text-xs text-navy/60">No attendance requests yet.</p>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  function renderRequestActions(r: AttendanceRequestRow) {
+    return (
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-secondary !px-2.5 !py-1 text-xs" onClick={() => openReview(r)}>
+          {r.status === 'PENDING' ? 'Review' : 'Details'}
+        </button>
+        {r.hasAttachment || r.attachment ? (
+          <button type="button" className="btn-secondary !px-2.5 !py-1 text-xs" onClick={() => void openAttachment(r.id)}>
+            Attachment
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+
+  function renderHrSection() {
+    if (!hrData) return null;
+    const counts = hrData.counts;
+    return (
+      <div className="space-y-6">
+        <div className="grid gap-3 grid-cols-2 lg:grid-cols-5">
+          {[
+            ['Pending', counts.pending, 'text-amber-700'],
+            ['Submitted today', counts.submittedToday, 'text-navy'],
+            ['Approved', counts.approved, 'text-emerald-700'],
+            ['Rejected', counts.rejected, 'text-red-700'],
+            ['Expired windows (30d)', counts.expiredWindows, 'text-red-700'],
+          ].map(([label, value, tone]) => (
+            <div key={String(label)} className="card p-4">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-navy/50">{label}</p>
+              <p className={`mt-1 text-2xl font-bold ${tone}`}>{value}</p>
+            </div>
+          ))}
+        </div>
+        <p className="text-xs text-navy/50">
+          Today approved: {counts.todayApproved} · Today rejected: {counts.todayRejected} ·
+          Expired window range {hrData.expiredWindowRange.from} to {hrData.expiredWindowRange.to} (IST)
+        </p>
+
+        <section className="card p-5">
+          <h2 className="text-sm font-semibold text-navy">Attendance approval queue</h2>
+          <p className="mt-1 text-xs text-navy/60">HR and Owner can approve or reject independently; first decision wins and is immutable. Self-approval is blocked.</p>
+          <form onSubmit={applyFilters} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <input aria-label="Employee name or ID" className="input" placeholder="Employee name or code" value={filterForm.employee} onChange={(e) => setFilterForm({ ...filterForm, employee: e.target.value })} />
+            <select aria-label="Department filter" className="input" value={filterForm.departmentId} onChange={(e) => setFilterForm({ ...filterForm, departmentId: e.target.value })}>
+              <option value="">All departments</option>
+              {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+            </select>
+            <input aria-label="Attendance date filter" type="date" className="input" value={filterForm.date} onChange={(e) => setFilterForm({ ...filterForm, date: e.target.value })} />
+            <select aria-label="Request type filter" className="input" value={filterForm.type} onChange={(e) => setFilterForm({ ...filterForm, type: e.target.value })}>
+              <option value="">All request types</option>
+              {REQUEST_TYPES.map((t) => <option key={t} value={t}>{REQUEST_TYPE_LABEL[t]}</option>)}
+            </select>
+            <input aria-label="From date" type="date" className="input" value={filterForm.from} onChange={(e) => setFilterForm({ ...filterForm, from: e.target.value })} />
+            <input aria-label="To date" type="date" className="input" value={filterForm.to} onChange={(e) => setFilterForm({ ...filterForm, to: e.target.value })} />
+            <select aria-label="Status filter" className="input" value={filterForm.status} onChange={(e) => setFilterForm({ ...filterForm, status: e.target.value })}>
+              <option value="">All statuses</option>
+              <option value="PENDING">Pending</option>
+              <option value="APPROVED">Approved</option>
+              <option value="REJECTED">Rejected</option>
+            </select>
+            <input aria-label="Approver filter" className="input" placeholder="Approver name or email" value={filterForm.approver} onChange={(e) => setFilterForm({ ...filterForm, approver: e.target.value })} />
+            <div className="flex gap-2 sm:col-span-2 lg:col-span-4">
+              <button type="submit" className="btn-primary">Apply filters</button>
+              <button type="button" className="btn-secondary" onClick={resetFilters}>Reset</button>
+            </div>
+          </form>
+
+          {reviewRequest ? (
+            <div className="mt-5 rounded-xl border border-medical/30 bg-medical/5 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-navy">
+                  {reviewRequest.status === 'PENDING' ? 'Review request' : 'Request details'}: {reviewRequest.employee?.fullName} ({reviewRequest.employee?.employeeCode})
+                </h3>
+                <button type="button" className="btn-secondary !px-2.5 !py-1 text-xs" onClick={() => { setReviewRequest(null); setAuditLogs(null); }}>Close</button>
+              </div>
+              <div className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
+                <p><strong>Date:</strong> {reviewRequest.attendanceDate}</p>
+                <p><strong>Type:</strong> {REQUEST_TYPE_LABEL[reviewRequest.requestType] ?? reviewRequest.requestType}</p>
+                <p><strong>Requested (IST):</strong> {formatIstTime(reviewRequest.requestedCheckInUtc)}–{formatIstTime(reviewRequest.requestedCheckOutUtc)}</p>
+                <p><strong>Computed status:</strong> {STATUS_LABEL[reviewRequest.computedStatus] ?? reviewRequest.computedStatus} · {formatMinutes(reviewRequest.computedWorkedMinutes)}</p>
+                <p className="sm:col-span-2"><strong>Reason:</strong> {reviewRequest.reason}</p>
+                <p><strong>Submitted:</strong> {formatIstDateTime(reviewRequest.submittedAt)} IST</p>
+                <p><strong>Window deadline:</strong> {formatIstDateTime(reviewRequest.windowDeadlineUtc)} IST</p>
+                {reviewRequest.status !== 'PENDING' ? (
+                  <>
+                    <p><strong>Status:</strong> {STATUS_LABEL[reviewRequest.status] ?? reviewRequest.status}</p>
+                    <p><strong>Decided by:</strong> {reviewRequest.approver?.fullName ?? reviewRequest.decidedBy ?? '—'} ({reviewRequest.decidedByRole ?? '—'}) · {formatIstDateTime(reviewRequest.decidedAt)} IST</p>
+                    {reviewRequest.decisionReason ? <p className="sm:col-span-2"><strong>{reviewRequest.status === 'REJECTED' ? 'Rejection reason' : 'Decision note'}:</strong> {reviewRequest.decisionReason}</p> : null}
+                    {reviewRequest.payrollOverride ? <p className="sm:col-span-2 text-amber-800"><strong>Payroll override:</strong> {reviewRequest.payrollOverrideReason}</p> : null}
+                  </>
+                ) : null}
+              </div>
+
+              {reviewRequest.status === 'PENDING' ? (
+                <form onSubmit={submitDecision} className="mt-4 grid gap-3 border-t border-navy/10 pt-4 sm:grid-cols-2">
+                  <label className="text-xs font-semibold text-navy/70">
+                    Decision
+                    <select aria-label="Decision" className="input mt-1" value={decision} onChange={(e) => setDecision(e.target.value as 'APPROVED' | 'REJECTED')}>
+                      <option value="APPROVED">Approve</option>
+                      <option value="REJECTED">Reject</option>
+                    </select>
+                  </label>
+                  <label className="text-xs font-semibold text-navy/70">
+                    {decision === 'REJECTED' ? 'Rejection reason (required)' : 'Approval note (optional)'}
+                    <input aria-label="Decision reason" required={decision === 'REJECTED'} minLength={decision === 'REJECTED' ? 3 : undefined} maxLength={500} className="input mt-1" value={decisionReason} onChange={(e) => setDecisionReason(e.target.value)} />
+                  </label>
+                  {decision === 'APPROVED' && isOwner ? (
+                    <>
+                      <label className="flex items-center gap-2 text-xs font-semibold text-navy/70 sm:col-span-2">
+                        <input type="checkbox" checked={payrollOverride} onChange={(e) => setPayrollOverride(e.target.checked)} />
+                        Payroll for this month is finalized — apply Owner payroll override (locked payroll is not silently recalculated)
+                      </label>
+                      {payrollOverride ? (
+                        <label className="text-xs font-semibold text-navy/70 sm:col-span-2">
+                          Payroll override reason (min 10 characters)
+                          <input aria-label="Payroll override reason" required minLength={10} maxLength={500} className="input mt-1" value={payrollOverrideReason} onChange={(e) => setPayrollOverrideReason(e.target.value)} />
+                        </label>
+                      ) : null}
+                    </>
+                  ) : null}
+                  <div className="flex flex-wrap gap-2 sm:col-span-2">
+                    <button type="submit" disabled={busy} className="btn-primary">{busy ? 'Saving…' : `Confirm ${decision === 'APPROVED' ? 'approval' : 'rejection'}`}</button>
+                    <button type="button" className="btn-secondary" onClick={() => { setReviewRequest(null); setAuditLogs(null); }}>Cancel</button>
+                  </div>
+                </form>
+              ) : null}
+
+              <div className="mt-4 border-t border-navy/10 pt-3">
+                <button type="button" className="btn-secondary !px-3 !py-1.5 text-xs" onClick={() => void loadAudit(reviewRequest.id)}>
+                  Load immutable audit log
+                </button>
+                {auditLogs ? (
+                  <ul className="mt-2 space-y-2 text-xs">
+                    {auditLogs.map((row) => (
+                      <li key={row.id} className="rounded-lg border border-navy/10 bg-white p-2">
+                        <p className="font-semibold text-navy">{row.action} · {row.actorRole} · {formatIstDateTime(row.createdAt)} IST</p>
+                        <p className="text-navy/70">Requested: {formatIstTime(row.requestedTimes?.checkInUtc ?? null)}–{formatIstTime(row.requestedTimes?.checkOutUtc ?? null)} IST · Reason: {row.reason}</p>
+                        {row.approverRole ? <p className="text-navy/70">Approver role: {row.approverRole} · Decision: {formatIstDateTime(row.decisionAt)} IST</p> : null}
+                        {row.rejectionReason ? <p className="text-red-700">Rejection reason: {row.rejectionReason}</p> : null}
+                        {row.originalValues ? <p className="break-all text-navy/50">Before: {JSON.stringify(row.originalValues)}</p> : null}
+                        {row.updatedValues ? <p className="break-all text-navy/50">After: {JSON.stringify(row.updatedValues)}</p> : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="mt-5 hidden overflow-x-auto lg:block">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-ice/60 text-[11px] uppercase text-navy/60">
+                <tr>
+                  <th className="px-3 py-2">Employee</th>
+                  <th className="px-3 py-2">Date</th>
+                  <th className="px-3 py-2">Type</th>
+                  <th className="px-3 py-2">Requested (IST)</th>
+                  <th className="px-3 py-2">Status</th>
+                  <th className="px-3 py-2">Approver</th>
+                  <th className="px-3 py-2">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(listData?.items ?? []).map((r) => (
+                  <tr key={r.id} className="border-t border-navy/5 align-top">
+                    <td className="px-3 py-2">
+                      <p className="font-semibold text-navy">{r.employee?.fullName ?? r.employeeId}</p>
+                      <p className="text-navy/50">{r.employee?.employeeCode}{r.employee?.department ? ` · ${r.employee.department.name}` : ''}</p>
+                    </td>
+                    <td className="px-3 py-2">{r.attendanceDate}</td>
+                    <td className="px-3 py-2">{REQUEST_TYPE_LABEL[r.requestType] ?? r.requestType}</td>
+                    <td className="px-3 py-2">{formatIstTime(r.requestedCheckInUtc)}–{formatIstTime(r.requestedCheckOutUtc)}</td>
+                    <td className="px-3 py-2">
+                      <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusClass(r.status)}`}>
+                        {STATUS_LABEL[r.status] ?? r.status}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2">
+                      {r.approver ? `${r.approver.fullName} (${r.decidedByRole ?? '—'})` : '—'}
+                      {r.status === 'REJECTED' && r.decisionReason ? <p className="mt-0.5 text-red-700">{r.decisionReason}</p> : null}
+                    </td>
+                    <td className="px-3 py-2">{renderRequestActions(r)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="mt-5 space-y-2 lg:hidden">
+            {(listData?.items ?? []).map((r) => (
+              <div key={r.id} className="rounded-lg border border-navy/10 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-navy">{r.employee?.fullName ?? r.employeeId} ({r.employee?.employeeCode})</span>
+                  <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusClass(r.status)}`}>
+                    {STATUS_LABEL[r.status] ?? r.status}
+                  </span>
+                </div>
+                <p className="mt-1 text-navy/70">{r.attendanceDate} · {REQUEST_TYPE_LABEL[r.requestType] ?? r.requestType} · {formatIstTime(r.requestedCheckInUtc)}–{formatIstTime(r.requestedCheckOutUtc)} IST</p>
+                {r.status === 'REJECTED' && r.decisionReason ? <p className="mt-1 text-red-700">Rejection: {r.decisionReason}</p> : null}
+                <div className="mt-2">{renderRequestActions(r)}</div>
+              </div>
+            ))}
+          </div>
+
+          {listData && !listData.items.length ? <p className="mt-4 text-xs text-navy/60">No attendance requests match the filters.</p> : null}
+
+          {listData && listData.totalPages > 1 ? (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-navy/60">Page {listData.page} of {listData.totalPages} · {listData.total} total</span>
+              <div className="flex gap-2">
+                <button type="button" className="btn-secondary !px-3 !py-1.5 text-xs" disabled={listData.page <= 1} onClick={() => setListPage((p) => Math.max(1, p - 1))}>Previous</button>
+                <button type="button" className="btn-secondary !px-3 !py-1.5 text-xs" disabled={listData.page >= listData.totalPages} onClick={() => setListPage((p) => p + 1)}>Next</button>
+              </div>
+            </div>
+          ) : null}
+        </section>
+
+        <div className="grid gap-6 lg:grid-cols-2">
+          <section className="card p-5">
+            <h2 className="text-sm font-semibold text-navy">Shift policy (IST)</h2>
+            <p className="mt-1 text-xs text-navy/60">
+              Priority: Holiday &gt; Weekly Off &gt; Half-day (&lt;50% scheduled) &gt; Late &gt; Early Departure &gt; Present.
+              A shift is required before employees can submit attendance.
+            </p>
+            <form onSubmit={onShiftSubmit} className="mt-3 grid gap-2 sm:grid-cols-2">
+              <input aria-label="Shift name" required className="input" placeholder="Shift name" value={shiftForm.name} onChange={(e) => setShiftForm({ ...shiftForm, name: e.target.value })} />
+              <input aria-label="Effective from" type="date" required className="input" value={shiftForm.effectiveFrom} onChange={(e) => setShiftForm({ ...shiftForm, effectiveFrom: e.target.value })} />
+              <label className="text-xs font-semibold text-navy/70">Start time
+                <input aria-label="Start time" type="time" required className="input mt-1" value={shiftForm.startTime} onChange={(e) => setShiftForm({ ...shiftForm, startTime: e.target.value })} />
+              </label>
+              <label className="text-xs font-semibold text-navy/70">End time
+                <input aria-label="End time" type="time" required className="input mt-1" value={shiftForm.endTime} onChange={(e) => setShiftForm({ ...shiftForm, endTime: e.target.value })} />
+              </label>
+              <label className="text-xs font-semibold text-navy/70">Grace minutes
+                <input aria-label="Grace minutes" type="number" min={0} max={120} className="input mt-1" value={shiftForm.graceMinutes} onChange={(e) => setShiftForm({ ...shiftForm, graceMinutes: Number(e.target.value) })} />
+              </label>
+              <label className="text-xs font-semibold text-navy/70">Break minutes
+                <input aria-label="Break minutes" type="number" min={0} max={480} className="input mt-1" value={shiftForm.breakMinutes} onChange={(e) => setShiftForm({ ...shiftForm, breakMinutes: Number(e.target.value) })} />
+              </label>
+              <div className="text-xs font-semibold text-navy/70 sm:col-span-2">
+                Weekly off days
+                <div className="mt-1 flex flex-wrap gap-2">
+                  {WEEKDAYS.map((day, index) => (
+                    <label key={day} className="flex items-center gap-1 rounded-lg border border-navy/10 px-2 py-1 text-xs font-medium">
+                      <input
+                        type="checkbox"
+                        checked={shiftForm.weeklyOffDays.includes(index)}
+                        onChange={(e) => setShiftForm({
+                          ...shiftForm,
+                          weeklyOffDays: e.target.checked
+                            ? [...shiftForm.weeklyOffDays, index].sort()
+                            : shiftForm.weeklyOffDays.filter((d) => d !== index),
+                        })}
+                      />
+                      {day}
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <button type="submit" disabled={busy} className="btn-primary sm:col-span-2">Save shift</button>
+            </form>
+            <div className="mt-4">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-navy/60">Configured shifts ({shifts.length})</h3>
+              {shifts.length ? (
+                <ul className="mt-2 space-y-1 text-xs">
+                  {shifts.map((s) => (
+                    <li key={s.id} className="rounded-lg bg-ice/60 px-3 py-2">
+                      <strong>{s.name}</strong> · {s.startTime}–{s.endTime} IST · grace {s.graceMinutes}m · break {s.breakMinutes}m · off {s.weeklyOffDays.map((d) => WEEKDAYS[d]).join(', ') || '—'} · effective {s.effectiveFrom.slice(0, 10)}
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="mt-1 text-xs text-navy/60">No shifts configured yet. Employees cannot submit attendance until a shift exists.</p>}
+            </div>
+          </section>
+
+          <section className="card p-5">
+            <h2 className="text-sm font-semibold text-navy">Holidays</h2>
+            <form onSubmit={onHolidaySubmit} className="mt-3 grid gap-2 sm:grid-cols-2">
+              <input aria-label="Holiday name" required className="input" placeholder="Holiday name" value={holidayForm.name} onChange={(e) => setHolidayForm({ ...holidayForm, name: e.target.value })} />
+              <input aria-label="Holiday date" type="date" required className="input" value={holidayForm.date} onChange={(e) => setHolidayForm({ ...holidayForm, date: e.target.value })} />
+              <label className="flex items-center gap-2 text-xs font-semibold text-navy/70">
+                <input type="checkbox" checked={holidayForm.isPaid} onChange={(e) => setHolidayForm({ ...holidayForm, isPaid: e.target.checked })} />
+                Paid holiday
+              </label>
+              <button type="submit" disabled={busy} className="btn-secondary">Add holiday</button>
+            </form>
+            {holidays.length ? (
+              <ul className="mt-4 space-y-1 text-xs">
+                {holidays.map((h) => (
+                  <li key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-ice/60 px-3 py-2">
+                    <span><strong>{h.date.slice(0, 10)}</strong> · {h.name}</span>
+                    <span className="text-navy/50">{h.isPaid ? 'Paid' : 'Unpaid'}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="mt-3 text-xs text-navy/60">No holidays configured.</p>}
+          </section>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -130,106 +1047,20 @@ export default function AttendancePage() {
       {error ? <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div> : null}
       {notice ? <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{notice}</div> : null}
 
-      <section className="card overflow-hidden">
-        <div className="border-b border-navy/10 px-5 py-4">
-          <h2 className="text-sm font-semibold text-navy">Attendance days (IST, authorized scope)</h2>
+      {isHr ? renderHrSection() : null}
+
+      {hasEmployeeLink ? (
+        <div className={isHr ? 'border-t border-navy/10 pt-6' : ''}>
+          {isHr ? <h2 className="mb-3 text-base font-bold text-navy">My attendance</h2> : null}
+          {selfData ? renderSelfService() : <p className="text-sm text-navy/60" role="status">Loading your attendance…</p>}
         </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-ice/60 text-xs uppercase text-navy/60">
-              <tr><th className="px-5 py-3">Date</th><th className="px-5 py-3">Employee</th><th className="px-5 py-3">Status</th><th className="px-5 py-3">Worked</th><th className="px-5 py-3">Source</th></tr>
-            </thead>
-            <tbody>
-              {days.map((d) => (
-                <tr key={d.id} className="border-t border-navy/5">
-                  <td className="px-5 py-3 font-medium">{d.workDate.slice(0, 10)}</td>
-                  <td className="px-5 py-3 font-mono text-xs">{d.employeeId.slice(0, 8)}…</td>
-                  <td className="px-5 py-3">{d.status}{d.isCorrected ? ' (corrected)' : ''}</td>
-                  <td className="px-5 py-3">{d.workedMinutes} min</td>
-                  <td className="px-5 py-3">{d.source}</td>
-                </tr>
-              ))}
-              {!days.length ? <tr><td colSpan={5} className="px-5 py-6 text-navy/60">No attendance records yet.</td></tr> : null}
-            </tbody>
-          </table>
+      ) : !isHr ? (
+        <div className="card p-5 text-sm text-navy/70">
+          No employee profile is linked to this account. Ask HR/Owner to link your HRMS user to an employee record to submit attendance requests.
         </div>
-      </section>
-
-      <section className="card p-5">
-        <h2 className="text-sm font-semibold text-navy">Request a correction</h2>
-        <p className="mt-1 text-xs text-navy/60">Requests stay PENDING until an HR Admin approves; approved corrections are protected from raw re-finalization.</p>
-        <form onSubmit={onCorrection} className="mt-4 grid gap-3 sm:grid-cols-2">
-          {canWrite ? <input aria-label="Employee ID" className="input" placeholder="Employee ID (blank = self)" value={correctionForm.employeeId} onChange={(e) => setCorrectionForm({ ...correctionForm, employeeId: e.target.value })} /> : null}
-          <input aria-label="Date" type="date" required className="input" value={correctionForm.dateKey} onChange={(e) => setCorrectionForm({ ...correctionForm, dateKey: e.target.value })} />
-          <select aria-label="Proposed status" className="input" value={correctionForm.status} onChange={(e) => setCorrectionForm({ ...correctionForm, status: e.target.value })}>
-            {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
-          </select>
-          <input aria-label="Worked minutes" type="number" min={0} max={1440} className="input" value={correctionForm.workedMinutes} onChange={(e) => setCorrectionForm({ ...correctionForm, workedMinutes: Number(e.target.value) })} />
-          <input aria-label="Reason" required minLength={5} maxLength={500} className="input sm:col-span-2" placeholder="Reason for correction" value={correctionForm.reason} onChange={(e) => setCorrectionForm({ ...correctionForm, reason: e.target.value })} />
-          <button type="submit" disabled={busy} className="btn-primary">Submit request</button>
-        </form>
-      </section>
-
-      <section className="card p-5">
-        <h2 className="text-sm font-semibold text-navy">Correction queue</h2>
-        {corrections.length ? (
-          <ul className="mt-3 space-y-2 text-xs">
-            {corrections.map((c) => (
-              <li key={c.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-ice/60 px-3 py-2">
-                <span><strong>{c.status}</strong> · {c.proposedJson.dateKey ?? '—'} · {c.proposedJson.status ?? '—'} · {c.reason}</span>
-                {canWrite && c.status === 'PENDING' ? (
-                  <span className="flex gap-2">
-                    <button type="button" disabled={busy} onClick={() => void post(`/attendance/corrections/${c.id}/decision`, { decision: 'APPROVED' }, 'Correction approved')} className="btn-primary !px-2.5 !py-1 text-xs">Approve</button>
-                    <button type="button" disabled={busy} onClick={() => void post(`/attendance/corrections/${c.id}/decision`, { decision: 'REJECTED' }, 'Correction rejected')} className="btn-secondary !px-2.5 !py-1 text-xs">Reject</button>
-                  </span>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        ) : <p className="mt-2 text-xs text-navy/60">No correction requests.</p>}
-      </section>
-
-      {canWrite ? (
-        <div className="grid gap-6 lg:grid-cols-2">
-          <section className="card p-5">
-            <h2 className="text-sm font-semibold text-navy">Shift policy (IST)</h2>
-            <p className="mt-1 text-xs text-navy/60">Active shifts: {shifts.length}. Holiday policy: Holiday &gt; Weekly Off &gt; Half-day &gt; Late &gt; Early Departure &gt; Present.</p>
-            <form onSubmit={onShift} className="mt-3 grid gap-2 sm:grid-cols-2">
-              <input aria-label="Shift name" required className="input" placeholder="Shift name" value={shiftForm.name} onChange={(e) => setShiftForm({ ...shiftForm, name: e.target.value })} />
-              <input aria-label="Effective from" type="date" required className="input" value={shiftForm.effectiveFrom} onChange={(e) => setShiftForm({ ...shiftForm, effectiveFrom: e.target.value })} />
-              <input aria-label="Start time" type="time" required className="input" value={shiftForm.startTime} onChange={(e) => setShiftForm({ ...shiftForm, startTime: e.target.value })} />
-              <input aria-label="End time" type="time" required className="input" value={shiftForm.endTime} onChange={(e) => setShiftForm({ ...shiftForm, endTime: e.target.value })} />
-              <button type="submit" disabled={busy} className="btn-primary">Save shift</button>
-            </form>
-            <form onSubmit={onHoliday} className="mt-4 grid gap-2 sm:grid-cols-2">
-              <input aria-label="Holiday name" required className="input" placeholder="Holiday name" value={holidayForm.name} onChange={(e) => setHolidayForm({ ...holidayForm, name: e.target.value })} />
-              <input aria-label="Holiday date" type="date" required className="input" value={holidayForm.date} onChange={(e) => setHolidayForm({ ...holidayForm, date: e.target.value })} />
-              <button type="submit" disabled={busy} className="btn-secondary">Add holiday</button>
-            </form>
-          </section>
-
-          <section className="card p-5">
-            <h2 className="text-sm font-semibold text-navy">Biometric devices (worker-only polling)</h2>
-            <p className="mt-1 text-xs text-navy/60">Default adapter is <code>none</code>; no ZKTeco protocol/SDK is assumed until model and firmware are confirmed.</p>
-            {devices.length ? (
-              <ul className="mt-3 space-y-2 text-xs">
-                {devices.map((d) => (
-                  <li key={d.id} className="flex items-center justify-between gap-2 rounded-lg bg-ice/60 px-3 py-2">
-                    <span><strong>{d.name}</strong> · {d.model ?? 'unspecified'} · {d.status}</span>
-                    <button type="button" disabled={busy} onClick={() => void post(`/attendance/devices/${d.id}/sync`, {}, 'Sync queued')} className="btn-secondary !px-2.5 !py-1 text-xs">Queue sync</button>
-                  </li>
-                ))}
-              </ul>
-            ) : <p className="mt-2 text-xs text-navy/60">No devices registered.</p>}
-            <form onSubmit={onDevice} className="mt-4 grid gap-2 sm:grid-cols-3">
-              <input aria-label="Device name" required className="input" placeholder="Device name" value={deviceForm.name} onChange={(e) => setDeviceForm({ ...deviceForm, name: e.target.value })} />
-              <input aria-label="Device model" className="input" placeholder="Model" value={deviceForm.model} onChange={(e) => setDeviceForm({ ...deviceForm, model: e.target.value })} />
-              <input aria-label="Firmware" className="input" placeholder="Firmware" value={deviceForm.firmware} onChange={(e) => setDeviceForm({ ...deviceForm, firmware: e.target.value })} />
-              <button type="submit" disabled={busy} className="btn-secondary">Register device</button>
-            </form>
-          </section>
-        </div>
-      ) : null}
+      ) : (
+        <p className="text-xs text-navy/50">Your HR/Owner account is not linked to an employee profile, so personal attendance submission is unavailable.</p>
+      )}
     </Shell>
   );
 }

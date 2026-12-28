@@ -261,7 +261,10 @@ export async function requestReportExport(actor: Actor, input: ExportRequest, me
       status: 'QUEUED',
     },
   });
-  await enqueueIdempotent('report-generate', sha256Hex(`report:${row.id}`), { exportId: row.id });
+  await enqueueIdempotent('report-generate', sha256Hex(`report:${row.id}`), {
+    idempotencyKey: row.id,
+    payload: { exportId: row.id },
+  });
   await recordAudit(getPrisma(), {
     ...meta,
     action: 'report_export_requested',

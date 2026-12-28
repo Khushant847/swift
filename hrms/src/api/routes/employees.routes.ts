@@ -169,7 +169,6 @@ const EMPLOYEE_UNIQUE_CONFLICTS: Record<string, string> = {
   email: 'Email is already used by another employee.',
   aadhaarHash: 'Aadhaar number is already linked to another employee.',
   panHash: 'PAN is already linked to another employee.',
-  deviceUserId: 'Device user ID is already assigned to another employee.',
   userId: 'User account is already linked to another employee.',
 };
 

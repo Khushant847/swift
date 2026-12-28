@@ -82,3 +82,27 @@ export const exportLimiter = redisRateLimit({
   keyPrefix: 'export',
   accountKey: (req) => req.actor?.userId ?? null,
 });
+
+/** Attendance requests: 20 submissions/hour per authenticated user. */
+export const attendanceSubmitLimiter = redisRateLimit({
+  windowSeconds: 60 * 60,
+  max: 20,
+  keyPrefix: 'attendance_submit',
+  accountKey: (req) => req.actor?.userId ?? null,
+});
+
+/** Attendance decisions: 200 decisions/hour per approver account. */
+export const attendanceDecisionLimiter = redisRateLimit({
+  windowSeconds: 60 * 60,
+  max: 200,
+  keyPrefix: 'attendance_decision',
+  accountKey: (req) => req.actor?.userId ?? null,
+});
+
+/** Attendance evidence uploads: 30 upload tokens/confirmations per hour per user. */
+export const attendanceUploadLimiter = redisRateLimit({
+  windowSeconds: 60 * 60,
+  max: 30,
+  keyPrefix: 'attendance_upload',
+  accountKey: (req) => req.actor?.userId ?? null,
+});

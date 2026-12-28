@@ -33,8 +33,22 @@ enum AttendanceStatus {
   EARLY_DEPARTURE
   WEEKLY_OFF
   HOLIDAY
-  MISSING_PUNCH
+  MISSING_PUNCH // legacy only; retained for historical rows, never written by the approval workflow
   LEAVE
+  PENDING_CORRECTION
+}
+
+enum AttendanceRequestType {
+  COMPLETE_ATTENDANCE
+  MISSED_CHECK_IN
+  MISSED_CHECK_OUT
+  ATTENDANCE_CORRECTION
+}
+
+enum AttendanceRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 enum TaskStatus {
@@ -174,7 +188,6 @@ model Designation {
 model Employee {
   id                  String           @id @default(cuid())
   employeeCode        String           @unique
-  deviceUserId        String?          @unique // ZKTeco/device user ID mapping; no biometric templates
   userId              String?          @unique
   fullName            String
   email               String           @unique
@@ -205,6 +218,7 @@ model Employee {
   documents           Document[]
   history             EmployeeHistory[]
   attendance          AttendanceDay[]
+  attendanceRequests  AttendanceRequest[]
   leaveRequests       LeaveRequest[]
   salaryStructures    SalaryStructure[]
   payrollItems        PayrollItem[]
@@ -237,11 +251,12 @@ model Document {
   uploadedBy      String
   uploadedAt      DateTime @default(now())
   employee        Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  attendanceAttachments AttendanceRequest[]
   @@index([employeeId])
   @@index([employeeId, kind])
 }
 
-// ── Modules 3 & 4: Attendance & Biometric Adapter ──────────────
+// ── Modules 3 & 4: Attendance & Approval Workflow ──────────────
 model Shift {
   id                        String   @id @default(cuid())
   name                      String   @unique
@@ -262,42 +277,6 @@ model Holiday {
   isPaid  Boolean  @default(true)
 }
 
-model Device {
-  id         String    @id @default(cuid())
-  name       String    @unique
-  model      String?
-  firmware   String?
-  lanHost    String?
-  lastSyncAt DateTime?
-  status     String    @default("UNKNOWN")
-  syncRuns   DeviceSyncRun[]
-}
-
-model DeviceSyncRun {
-  id            String    @id @default(cuid())
-  deviceId      String
-  startedAt     DateTime  @default(now())
-  finishedAt    DateTime?
-  status        String
-  receivedCount Int       @default(0)
-  insertedCount Int       @default(0)
-  error         String?
-  device        Device    @relation(fields: [deviceId], references: [id])
-  @@index([deviceId, startedAt])
-}
-
-model BiometricRawEvent {
-  id           String   @id @default(cuid())
-  deviceId     String
-  deviceUserId String
-  punchTsUtc   DateTime
-  punchType    String?
-  rawHash      String // dedupe key from normalized device payload
-  syncedAt     DateTime @default(now())
-  @@unique([deviceId, rawHash])
-  @@index([deviceUserId, punchTsUtc])
-}
-
 model AttendanceDay {
   id              String           @id @default(cuid())
   employeeId      String
@@ -307,27 +286,72 @@ model AttendanceDay {
   workedMinutes   Int              @default(0)
   overtimeMinutes Int              @default(0)
   status          AttendanceStatus
-  source          String // biometric | manual
+  source          String // attendance_request | leave | legacy import
   isCorrected     Boolean          @default(false)
   finalizedAt     DateTime?
   employee        Employee         @relation(fields: [employeeId], references: [id])
-  corrections     AttendanceCorrection[]
   @@unique([employeeId, workDate])
   @@index([workDate, status])
 }
 
-model AttendanceCorrection {
-  id               String        @id @default(cuid())
-  attendanceDayId  String
-  requestedBy      String
-  reason           String
-  proposedJson     Json
-  approvedBy       String?
-  status           String        @default("PENDING")
-  decidedAt        DateTime?
-  createdAt        DateTime      @default(now())
-  attendanceDay    AttendanceDay @relation(fields: [attendanceDayId], references: [id])
+model AttendanceRequest {
+  id                      String                  @id @default(cuid())
+  employeeId              String
+  requestType             AttendanceRequestType
+  attendanceDate          DateTime                @db.Date
+  requestedCheckInUtc     DateTime
+  requestedCheckOutUtc    DateTime
+  reason                  String
+  attachmentDocumentId    String?
+  status                  AttendanceRequestStatus @default(PENDING)
+  computedStatus          AttendanceStatus
+  computedWorkedMinutes   Int                     @default(0)
+  computedOvertimeMinutes Int                     @default(0)
+  windowDeadlineUtc       DateTime
+  submittedBy             String
+  submittedAt             DateTime                @default(now())
+  decidedBy               String?
+  decidedByRole           HrmsRole?
+  decidedAt               DateTime?
+  decisionReason          String?
+  payrollOverride         Boolean                 @default(false)
+  payrollOverrideReason   String?
+  createdAt               DateTime                @default(now())
+  employee                Employee                @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  attachment              Document?               @relation(fields: [attachmentDocumentId], references: [id], onDelete: SetNull)
+  @@index([employeeId, attendanceDate])
   @@index([status, createdAt])
+  @@index([attendanceDate, status])
+  @@index([employeeId, status])
+  @@index([decidedBy, decidedAt])
+  @@index([createdAt])
+}
+
+// Append-only audit trail for the attendance approval workflow. Rows are immutable
+// at the database level (BEFORE UPDATE OR DELETE trigger). requestId/employeeId are
+// stable string references (not cascading FKs) so history survives unrelated cleanup.
+model AttendanceAuditLog {
+  id                 BigInt   @id @default(autoincrement())
+  requestId          String
+  employeeId         String
+  action             String // SUBMITTED | APPROVED | REJECTED | APPROVED_PAYROLL_OVERRIDE
+  submittedBy        String
+  actorUserId        String
+  actorRole          String
+  attendanceDate     DateTime @db.Date
+  originalValuesJson Json?
+  requestedTimesJson Json?
+  reason             String
+  approverUserId     String?
+  approverRole       String?
+  decisionAt         DateTime?
+  rejectionReason    String?
+  updatedValuesJson  Json?
+  ipAddress          String?
+  createdAt          DateTime @default(now())
+  @@index([requestId, createdAt])
+  @@index([employeeId, attendanceDate])
+  @@index([createdAt])
 }
 
 // ── Module 5: Tasks ────────────────────────────────────────────

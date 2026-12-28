@@ -2,9 +2,7 @@ import { Queue } from 'bullmq';
 import { getRedis } from './redis.js';
 
 export const QUEUE_NAMES = [
-  'biometric-sync',
-  'attendance-finalize',
-  'missing-punch-detect',
+  'attendance-deadline-scan',
   'recurring-task-generate',
   'task-reminders',
   'overdue-detect',

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { Server } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { exportSPKI, generateKeyPair, SignJWT } from 'jose';
 import { authenticator } from '../src/shared/mfa.js';
@@ -11,10 +11,10 @@ import { createApp } from '../src/api/app.js';
 import { env } from '../src/shared/config.js';
 import { getPrisma } from '../src/shared/prisma.js';
 import { getRedis } from '../src/shared/redis.js';
-import { hashPassword } from '../src/shared/crypto.js';
-import { registerBiometricAdapter } from '../src/shared/biometric/adapter.js';
-import { finalizeAttendanceDay, syncDevicePunches } from '../src/shared/biometric/service.js';
-import { istDateAsUtcDate, istDateStartUtc, parseHm } from '../src/shared/time.js';
+import { hashPassword, sha256Hex } from '../src/shared/crypto.js';
+import { istDateAsUtcDate, istDateKey, istDateStartUtc } from '../src/shared/time.js';
+import { scanAttendanceDeadlines } from '../src/shared/attendance/service.js';
+import { getQueue } from '../src/shared/queues.js';
 import {
   detectOverdueTasks, generateRecurringTasks, scheduleDueSoonReminders,
 } from '../src/shared/tasks/service.js';
@@ -76,7 +76,6 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
   const createdEmployeeIds: string[] = [];
   const createdDeptIds: string[] = [];
   const createdDesignationIds: string[] = [];
-  const createdDeviceIds: string[] = [];
   const createdShiftIds: string[] = [];
   const createdHolidayIds: string[] = [];
   const createdTemplateIds: string[] = [];
@@ -336,11 +335,33 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       }
     });
 
-    const dayKey = '2026-12-21'; // Monday IST
-    const deviceUserId = `ZK-${unique}`;
-    let deviceId = '';
+    const dayKey = '2026-12-21'; // Monday IST (kept for Phase 6 task/leave fixtures)
+    const attendanceToday = istDateKey(new Date());
+    const attendanceMonth = attendanceToday.slice(0, 7);
+    const expiredDate = (() => {
+      const d = new Date(`${attendanceToday}T00:00:00.000Z`);
+      d.setUTCDate(d.getUTCDate() - 3);
+      return d.toISOString().slice(0, 10);
+    })();
+    let attHrClient: Client | null = null;
+    let attEmpAClient: Client | null = null;
+    let attEmpBClient: Client | null = null;
+    let attEmpCClient: Client | null = null;
+    let attHrUserId = '';
+    let attHrEmployeeId = '';
+    let attEmpAUserId = '';
+    let attEmpBUserId = '';
+    let attEmpCUserId = '';
+    let requestA1Id = '';
+    let requestA2Id = '';
+    let requestA3Id = '';
+    let requestHrId = '';
+    let requestB1Id = '';
+    let requestB2Id = '';
+    const notificationJob = (eventId: string) =>
+      getQueue('notification-deliver').getJob(sha256Hex(`notification:${eventId}`));
 
-    await t.test('Phase 5: shifts, holidays, devices and queue-only sync trigger', async () => {
+    await t.test('Phase 13 setup: shift, holiday, staff accounts and removed biometric routes', async () => {
       const shift = await owner.request('POST', '/api/v1/attendance/shifts', {
         name: `General-${unique}`, startTime: '09:00', endTime: '18:00',
         graceMinutes: 15, breakMinutes: 60, weeklyOffDays: [0], effectiveFrom: '2026-01-01',
@@ -354,87 +375,687 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       assert.equal(holiday.status, 201, JSON.stringify(holiday.json));
       createdHolidayIds.push(holiday.json.data.id);
 
-      const device = await owner.request('POST', '/api/v1/attendance/devices', {
-        name: `Device-${unique}`, model: 'synthetic-test', firmware: '1.0',
-      }, { 'Idempotency-Key': `device-${unique}` });
-      assert.equal(device.status, 201, JSON.stringify(device.json));
-      deviceId = device.json.data.id;
-      createdDeviceIds.push(deviceId);
+      // Biometric device and legacy correction APIs are completely removed.
+      const removedDevice = await owner.request('POST', '/api/v1/attendance/devices', {
+        name: `Removed-${unique}`, model: 'N-BM21',
+      }, { 'Idempotency-Key': `removed-device-${unique}` });
+      assert.equal(removedDevice.status, 404);
+      const removedCorrection = await owner.request('POST', '/api/v1/attendance/corrections', {
+        employeeId, dateKey: attendanceToday, reason: 'Removed endpoint check',
+        proposed: { status: 'HALF_DAY', workedMinutes: 240, overtimeMinutes: 0 },
+      }, { 'Idempotency-Key': `removed-correction-${unique}` });
+      assert.equal(removedCorrection.status, 404);
 
-      const sync = await owner.request('POST', `/api/v1/attendance/devices/${deviceId}/sync`, {}, { 'Idempotency-Key': `sync-${unique}` });
-      assert.equal(sync.status, 202, JSON.stringify(sync.json));
-      assert.equal(sync.json.data.queued, true);
-
-      await prisma.employee.update({ where: { id: employeeId }, data: { deviceUserId } });
-    });
-
-    await t.test('Phase 5: synthetic adapter raw punch dedupe, day finalization and correction protection', async () => {
-      const nine = new Date(istDateStartUtc(dayKey).getTime() + parseHm('09:00') * 60_000);
-      const six = new Date(istDateStartUtc(dayKey).getTime() + parseHm('18:00') * 60_000);
-      const origAdapter = env.HRMS_BIOMETRIC_ADAPTER;
-      env.HRMS_BIOMETRIC_ADAPTER = 'synthetic-test';
-      registerBiometricAdapter('synthetic-test', () => ({
-        model: 'synthetic-test',
-        fetchPunches: async () => [
-          { deviceUserId, punchTsUtc: nine, punchType: 'IN', rawHash: 'ignored' },
-          { deviceUserId, punchTsUtc: six, punchType: 'OUT', rawHash: 'ignored' },
-        ],
-        close: async () => {},
-      }));
-      try {
-        const first = await syncDevicePunches(deviceId);
-        assert.equal(first.received, 2);
-        assert.equal(first.inserted, 2);
-        const second = await syncDevicePunches(deviceId);
-        assert.equal(second.inserted, 0, 'duplicate raw punches must be ignored');
-      } finally {
-        env.HRMS_BIOMETRIC_ADAPTER = origAdapter;
+      for (const prefix of ['login:*', 'mfa:*', 'attendance_submit:*', 'attendance_decision:*', 'attendance_upload:*']) {
+        const keys = await redis.keys(prefix);
+        if (keys.length) await redis.del(...keys);
       }
 
-      const finalized = await finalizeAttendanceDay(employeeId, dayKey);
-      assert(finalized);
-      assert.equal(finalized.status, 'PRESENT');
-      assert.equal(finalized.workedMinutes, 480);
-      assert.equal(finalized.source, 'biometric');
-
-      const days = await owner.request('GET', `/api/v1/attendance/days?from=${dayKey}&to=${dayKey}&employeeId=${employeeId}`);
-      assert.equal(days.status, 200);
-      assert(days.json.data.some((d: any) => d.status === 'PRESENT' && d.workedMinutes === 480));
-
-      // Manager cannot read outside-department attendance.
-      assert(managerClient);
-      const idor = await managerClient.request('GET', `/api/v1/attendance/days?employeeId=${outsideEmployeeId}`);
-      assert.equal(idor.status, 404);
-      const scoped = await managerClient.request('GET', '/api/v1/attendance/days');
-      assert.equal(scoped.status, 200);
-      assert(!scoped.json.data.some((d: any) => d.employeeId === outsideEmployeeId));
-
-      const requested = await managerClient.request('POST', '/api/v1/attendance/corrections', {
-        employeeId, dateKey: dayKey, reason: `Device missed check-out ${unique}`,
-        proposed: { status: 'HALF_DAY', workedMinutes: 240, overtimeMinutes: 0 },
-      }, { 'Idempotency-Key': `corr-req-${unique}` });
-      assert.equal(requested.status, 201, JSON.stringify(requested.json));
-      assert.equal(requested.json.data.status, 'PENDING');
-
-      const decided = await owner.request('POST', `/api/v1/attendance/corrections/${requested.json.data.id}/decision`,
-        { decision: 'APPROVED' }, { 'Idempotency-Key': `corr-dec-${unique}` });
-      assert.equal(decided.status, 200, JSON.stringify(decided.json));
-
-      const corrected = await prisma.attendanceDay.findUniqueOrThrow({
-        where: { employeeId_workDate: { employeeId, workDate: istDateAsUtcDate(dayKey) } },
+      // HR Admin with MFA, linked to its own employee profile (for self-approval denial).
+      const hrEmail = `att-hr-${unique}@swift.test`;
+      const hrPassword = `AttHr#${unique}#2026!Secure`;
+      const hrUser = await prisma.user.create({
+        data: {
+          email: hrEmail, fullName: 'Attendance HR', passwordHash: await hashPassword(hrPassword),
+          grants: { create: [{ role: 'HR_ADMIN', scopeDepartmentId: null, grantedBy: 'SYSTEM' }] },
+        },
       });
-      assert.equal(corrected.status, 'HALF_DAY');
-      assert.equal(corrected.isCorrected, true);
+      createdUserIds.push(hrUser.id);
+      attHrUserId = hrUser.id;
+      const hrEmployee = await owner.request('POST', '/api/v1/employees', {
+        employeeCode: `SWHR-${unique}`, fullName: 'Attendance HR Employee',
+        email: `atthr-emp-${unique}@swift.test`, departmentId: deptId, joiningDate: '2026-01-01',
+      }, { 'Idempotency-Key': `att-hr-emp-${unique}` });
+      assert.equal(hrEmployee.status, 201, JSON.stringify(hrEmployee.json));
+      attHrEmployeeId = hrEmployee.json.data.id;
+      createdEmployeeIds.push(attHrEmployeeId);
+      await prisma.employee.update({ where: { id: attHrEmployeeId }, data: { userId: hrUser.id } });
 
-      // Later raw device re-finalization must not overwrite an HR-approved correction.
-      const afterRawSync = await finalizeAttendanceDay(employeeId, dayKey);
-      assert.equal(afterRawSync?.status, 'HALF_DAY');
-      assert.equal(afterRawSync?.isCorrected, true);
+      // Employee A is linked to the existing dept employee; Employee B is in the other department.
+      const empAUser = await prisma.user.create({
+        data: {
+          email: `att-emp-a-${unique}@swift.test`, fullName: 'Attendance Employee A',
+          passwordHash: await hashPassword(`AttEmpA#${unique}#2026!Secure`),
+          grants: { create: [{ role: 'EMPLOYEE', grantedBy: 'SYSTEM' }] },
+        },
+      });
+      createdUserIds.push(empAUser.id);
+      attEmpAUserId = empAUser.id;
+      await prisma.employee.update({ where: { id: employeeId }, data: { userId: empAUser.id } });
 
-      const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
-      assert.equal(audit.status, 200);
-      assert(audit.json.data.some((a: any) => a.action === 'attendance_correction_approved'));
-      assert(audit.json.data.some((a: any) => a.action === 'attendance_finalized'));
+      const empBUser = await prisma.user.create({
+        data: {
+          email: `att-emp-b-${unique}@swift.test`, fullName: 'Attendance Employee B',
+          passwordHash: await hashPassword(`AttEmpB#${unique}#2026!Secure`),
+          grants: { create: [{ role: 'EMPLOYEE', grantedBy: 'SYSTEM' }] },
+        },
+      });
+      createdUserIds.push(empBUser.id);
+      attEmpBUserId = empBUser.id;
+      await prisma.employee.update({ where: { id: outsideEmployeeId }, data: { userId: empBUser.id } });
+
+      // Employee C has no linked employee profile -> must fail closed.
+      const empCUser = await prisma.user.create({
+        data: {
+          email: `att-emp-c-${unique}@swift.test`, fullName: 'Attendance Unlinked',
+          passwordHash: await hashPassword(`AttEmpC#${unique}#2026!Secure`),
+          grants: { create: [{ role: 'EMPLOYEE', grantedBy: 'SYSTEM' }] },
+        },
+      });
+      createdUserIds.push(empCUser.id);
+      attEmpCUserId = empCUser.id;
+
+      attHrClient = makeClient(base);
+      assert.equal((await attHrClient.request('POST', '/api/v1/auth/login', {
+        email: hrEmail, password: hrPassword,
+      })).status, 200);
+      const hrSetup = await attHrClient.request('POST', '/api/v1/auth/mfa/setup');
+      assert.equal(hrSetup.status, 200);
+      assert.equal((await attHrClient.request('POST', '/api/v1/auth/mfa/setup/confirm', {
+        enable: true, code: authenticator.generate(hrSetup.json.data.secret as string),
+      })).status, 200);
+
+      attEmpAClient = makeClient(base);
+      assert.equal((await attEmpAClient.request('POST', '/api/v1/auth/login', {
+        email: `att-emp-a-${unique}@swift.test`, password: `AttEmpA#${unique}#2026!Secure`,
+      })).status, 200);
+      attEmpBClient = makeClient(base);
+      assert.equal((await attEmpBClient.request('POST', '/api/v1/auth/login', {
+        email: `att-emp-b-${unique}@swift.test`, password: `AttEmpB#${unique}#2026!Secure`,
+      })).status, 200);
+      attEmpCClient = makeClient(base);
+      assert.equal((await attEmpCClient.request('POST', '/api/v1/auth/login', {
+        email: `att-emp-c-${unique}@swift.test`, password: `AttEmpC#${unique}#2026!Secure`,
+      })).status, 200);
+
+      // Clear login counters so later phase logins do not trip the shared-IP limiter.
+      const loginKeys = await redis.keys('login:*');
+      if (loginKeys.length) await redis.del(...loginKeys);
+    });
+
+    await t.test('Phase 13: employee self-service submission, strict 48h window, duplicate guard and notifications', async () => {
+      assert(attEmpAClient && attEmpCClient);
+      const dash = await attEmpAClient.request('GET', '/api/v1/attendance/me/dashboard');
+      assert.equal(dash.status, 200, JSON.stringify(dash.json));
+      const dashboard = dash.json.data;
+      assert.equal(dashboard.todayKey, attendanceToday);
+      assert.equal(dashboard.shiftConfigured, true);
+      assert.equal(dashboard.today, null);
+      assert.deepEqual(dashboard.calendarDays, []);
+      const expectedDeadline = new Date(
+        istDateStartUtc(attendanceToday).getTime() + (9 * 60 + 48 * 60) * 60_000,
+      ).toISOString();
+      const todayWindow = dashboard.openWindows.find((w: any) => w.attendanceDate === attendanceToday);
+      assert(todayWindow, JSON.stringify(dashboard.openWindows));
+      assert.equal(todayWindow.deadlineUtc, expectedDeadline);
+      assert.equal(todayWindow.remainingSeconds > 0, true);
+
+      const submitA1 = await attEmpAClient.request('POST', '/api/v1/attendance/requests', {
+        requestType: 'COMPLETE_ATTENDANCE', attendanceDate: attendanceToday,
+        checkInTime: '09:00', checkOutTime: '18:00', reason: `Completed full shift ${unique}`,
+      }, { 'Idempotency-Key': `att-a1-${unique}` });
+      assert.equal(submitA1.status, 201, JSON.stringify(submitA1.json));
+      const a1 = submitA1.json.data;
+      requestA1Id = a1.id;
+      assert.equal(a1.status, 'PENDING');
+      assert.equal(a1.computedStatus, 'PRESENT');
+      assert.equal(a1.computedWorkedMinutes, 480);
+      assert.equal(a1.computedOvertimeMinutes, 0);
+      assert.equal(a1.submittedBy, attEmpAUserId);
+      assert.equal(a1.decidedBy, null);
+      assert.equal(a1.requestedCheckInUtc, new Date(istDateStartUtc(attendanceToday).getTime() + 9 * 3600_000).toISOString());
+      assert.equal(a1.requestedCheckOutUtc, new Date(istDateStartUtc(attendanceToday).getTime() + 18 * 3600_000).toISOString());
+      assert.equal(a1.windowDeadlineUtc, expectedDeadline);
+
+      // Submission never creates official attendance; only approval does.
+      assert.equal(await prisma.attendanceDay.count({
+        where: { employeeId, workDate: istDateAsUtcDate(attendanceToday) },
+      }), 0);
+      const daysBefore = await owner.request('GET',
+        `/api/v1/attendance/days?from=${attendanceToday}&to=${attendanceToday}&employeeId=${employeeId}`);
+      assert.equal(daysBefore.status, 200);
+      assert.equal(daysBefore.json.data.length, 0);
+
+      // Client-supplied timestamps / device clock / identity fields are rejected strictly.
+      for (const extra of [
+        { submittedAt: '2026-12-01T00:00:00.000Z' },
+        { deviceClock: '2026-12-01T00:00:00.000Z' },
+        { deviceUserId: 'ZK-ATT-1' },
+        { employeeId },
+      ]) {
+        const bypass = await attEmpAClient.request('POST', '/api/v1/attendance/requests', {
+          requestType: 'COMPLETE_ATTENDANCE', attendanceDate: attendanceToday,
+          checkInTime: '09:00', checkOutTime: '18:00', reason: `Clock bypass ${unique}`, ...extra,
+        }, { 'Idempotency-Key': `att-bypass-${unique}-${Object.keys(extra)[0]}` });
+        assert.equal(bypass.status, 400, JSON.stringify(bypass.json));
+        assert.equal(bypass.json.code, 'VALIDATION_ERROR');
+      }
+
+      // Outside the strict 48-hour server-time window: blocked even with valid times.
+      const expired = await attEmpAClient.request('POST', '/api/v1/attendance/requests', {
+        requestType: 'MISSED_CHECK_IN', attendanceDate: expiredDate,
+        checkInTime: '09:00', checkOutTime: '18:00', reason: `Late expired submission ${unique}`,
+      }, { 'Idempotency-Key': `att-expired-${unique}` });
+      assert.equal(expired.status, 422, JSON.stringify(expired.json));
+      assert.equal(expired.json.code, 'SUBMISSION_WINDOW_EXPIRED');
+      assert(await prisma.auditLog.findFirst({
+        where: { action: 'attendance_submission_window_expired', entityType: 'attendance_request' },
+      }));
+
+      // Duplicate pending request for the same employee/date is prevented.
+      const duplicate = await attEmpAClient.request('POST', '/api/v1/attendance/requests', {
+        requestType: 'MISSED_CHECK_OUT', attendanceDate: attendanceToday,
+        checkInTime: '09:10', checkOutTime: '18:00', reason: `Duplicate attempt ${unique}`,
+      }, { 'Idempotency-Key': `att-a1-dup-${unique}` });
+      assert.equal(duplicate.status, 409, JSON.stringify(duplicate.json));
+
+      // Notifications: submit success + one pending review job per active admin, no duplicates.
+      assert(await notificationJob(`attendance-submitted:${requestA1Id}`));
+      assert(await notificationJob(`attendance-pending:${requestA1Id}:${createdUserIds[0]}`));
+      assert(await notificationJob(`attendance-pending:${requestA1Id}:${attHrUserId}`));
+      const queued = await getQueue('notification-deliver').getJobs(['waiting', 'delayed']);
+      const pendingEvents = queued
+        .map((j) => (j.data as any)?.payload?.eventId ?? (j.data as any)?.eventId)
+        .filter((e): e is string => typeof e === 'string' && e.startsWith(`attendance-pending:${requestA1Id}:`));
+      assert(pendingEvents.includes(`attendance-pending:${requestA1Id}:${createdUserIds[0]}`));
+      assert(pendingEvents.includes(`attendance-pending:${requestA1Id}:${attHrUserId}`));
+      assert.equal(new Set(pendingEvents).size, pendingEvents.length, 'admin notifications must not duplicate');
+
+      // Unlinked employee profile fails closed on self-service.
+      const noLinkDash = await attEmpCClient.request('GET', '/api/v1/attendance/me/dashboard');
+      assert.equal(noLinkDash.status, 403);
+      assert.equal(noLinkDash.json.code, 'EMPLOYEE_LINK_REQUIRED');
+      const noLinkSubmit = await attEmpCClient.request('POST', '/api/v1/attendance/requests', {
+        requestType: 'COMPLETE_ATTENDANCE', attendanceDate: attendanceToday,
+        checkInTime: '09:00', checkOutTime: '18:00', reason: `No employee link ${unique}`,
+      }, { 'Idempotency-Key': `att-nolink-${unique}` });
+      assert.equal(noLinkSubmit.status, 403);
+      assert.equal(noLinkSubmit.json.code, 'EMPLOYEE_LINK_REQUIRED');
+    });
+
+    await t.test('Phase 13: HR independent approval, first-decision-wins, audit immutability and self-approval block', async () => {
+      assert(attHrClient && attEmpAClient && attEmpBClient);
+      // HR submits its own request; self-approval is forbidden.
+      const submitHr = await attHrClient.request('POST', '/api/v1/attendance/requests', {
+        requestType: 'MISSED_CHECK_IN', attendanceDate: attendanceToday,
+        checkInTime: '09:00', checkOutTime: '18:00', reason: `HR self attendance ${unique}`,
+      }, { 'Idempotency-Key': `att-hr-${unique}` });
+      assert.equal(submitHr.status, 201, JSON.stringify(submitHr.json));
+      requestHrId = submitHr.json.data.id;
+      const selfDecision = await attHrClient.request('POST',
+        `/api/v1/attendance/requests/${requestHrId}/decision`, { decision: 'APPROVED' },
+        { 'Idempotency-Key': `att-hr-self-${unique}` });
+      assert.equal(selfDecision.status, 403, JSON.stringify(selfDecision.json));
+      assert.match(selfDecision.json.error, /cannot decide your own/i);
+
+      // HR independently approves Employee A's request (no Owner chain required).
+      const approveA1 = await attHrClient.request('POST',
+        `/api/v1/attendance/requests/${requestA1Id}/decision`, { decision: 'APPROVED' },
+        { 'Idempotency-Key': `att-a1-hr-${unique}` });
+      assert.equal(approveA1.status, 200, JSON.stringify(approveA1.json));
+      assert.equal(approveA1.json.data.request.status, 'APPROVED');
+      assert.equal(approveA1.json.data.request.decidedBy, attHrUserId);
+      assert.equal(approveA1.json.data.request.decidedByRole, 'HR_ADMIN');
+      assert.equal(approveA1.json.data.attendanceDay.status, 'PRESENT');
+      assert.equal(approveA1.json.data.attendanceDay.workedMinutes, 480);
+      assert.equal(approveA1.json.data.attendanceDay.source, 'attendance_request');
+
+      const officialDay = await prisma.attendanceDay.findUniqueOrThrow({
+        where: { employeeId_workDate: { employeeId, workDate: istDateAsUtcDate(attendanceToday) } },
+      });
+      assert.equal(officialDay.status, 'PRESENT');
+      assert.equal(officialDay.overtimeMinutes, 0);
+      assert.equal(officialDay.finalizedAt?.toISOString(), approveA1.json.data.request.decidedAt);
+
+      // Owner cannot approve an already decided request; the decision is immutable.
+      const ownerSecond = await owner.request('POST',
+        `/api/v1/attendance/requests/${requestA1Id}/decision`, { decision: 'APPROVED' },
+        { 'Idempotency-Key': `att-a1-owner-${unique}` });
+      assert.equal(ownerSecond.status, 409, JSON.stringify(ownerSecond.json));
+      const hrSecond = await attHrClient.request('POST',
+        `/api/v1/attendance/requests/${requestA1Id}/decision`, { decision: 'REJECTED', reason: 'Changed mind' },
+        { 'Idempotency-Key': `att-a1-hr2-${unique}` });
+      assert.equal(hrSecond.status, 409, JSON.stringify(hrSecond.json));
+
+      // Immutable attendance audit trail captures submitter, requester times, approver and updated values.
+      const auditRows = await prisma.attendanceAuditLog.findMany({
+        where: { requestId: requestA1Id }, orderBy: { id: 'asc' },
+      });
+      assert.equal(auditRows.length, 2);
+      const [submittedRow, approvedRow] = auditRows;
+      assert.equal(submittedRow!.action, 'SUBMITTED');
+      assert.equal(submittedRow!.submittedBy, attEmpAUserId);
+      assert.equal(submittedRow!.actorUserId, attEmpAUserId);
+      assert.equal(submittedRow!.actorRole, 'EMPLOYEE');
+      assert.equal(submittedRow!.reason, `Completed full shift ${unique}`);
+      assert.equal((submittedRow!.requestedTimesJson as any).checkInUtc,
+        new Date(istDateStartUtc(attendanceToday).getTime() + 9 * 3600_000).toISOString());
+      assert.equal((submittedRow!.requestedTimesJson as any).checkOutUtc,
+        new Date(istDateStartUtc(attendanceToday).getTime() + 18 * 3600_000).toISOString());
+      assert.equal(submittedRow!.originalValuesJson, null);
+      assert.equal(approvedRow!.action, 'APPROVED');
+      assert.equal(approvedRow!.approverUserId, attHrUserId);
+      assert.equal(approvedRow!.approverRole, 'HR_ADMIN');
+      assert(approvedRow!.decisionAt);
+      assert.equal(approvedRow!.rejectionReason, null);
+      assert.equal((approvedRow!.updatedValuesJson as any).status, 'PRESENT');
+      assert.equal((approvedRow!.updatedValuesJson as any).workedMinutes, 480);
+
+      // Database triggers enforce append-only audit and immutable decided requests.
+      await assert.rejects(
+        () => prisma.$executeRawUnsafe(`UPDATE "AttendanceAuditLog" SET "reason" = 'tampered' WHERE "requestId" = $1`, requestA1Id),
+        /append-only/,
+      );
+      await assert.rejects(
+        () => prisma.$executeRawUnsafe(`DELETE FROM "AttendanceAuditLog" WHERE "requestId" = $1`, requestA1Id),
+        /append-only/,
+      );
+      await assert.rejects(
+        () => prisma.$executeRawUnsafe(`UPDATE "AttendanceRequest" SET "status" = 'PENDING' WHERE "id" = $1`, requestA1Id),
+        /immutable after a decision/,
+      );
+
+      const auditView = await owner.request('GET', `/api/v1/attendance/requests/${requestA1Id}/audit-logs`);
+      assert.equal(auditView.status, 200, JSON.stringify(auditView.json));
+      assert.equal(auditView.json.data.length, 2);
+      assert.equal(auditView.json.data[0].action, 'SUBMITTED');
+      assert.equal(auditView.json.data[1].action, 'APPROVED');
+      assert(await notificationJob(`attendance-decision:${requestA1Id}`));
+
+      // Employee dashboard reflects the approved official day and monthly calendar.
+      const empDash = await attEmpAClient.request('GET', '/api/v1/attendance/me/dashboard');
+      assert.equal(empDash.status, 200, JSON.stringify(empDash.json));
+      const ed = empDash.json.data;
+      assert.equal(ed.today?.status, 'PRESENT');
+      assert.equal(ed.summary.presentDays, 1);
+      assert(ed.calendarDays.some((c: any) => c.attendanceDate === attendanceToday && c.status === 'PRESENT'));
+      assert.equal(ed.requestCounts.APPROVED, 1);
+      assert(ed.recentRequests.some((r: any) => r.id === requestA1Id && r.status === 'APPROVED'));
+      assert(!ed.openWindows.some((w: any) => w.attendanceDate === attendanceToday));
+
+      // Employee cannot access another employee's request (IDOR defense).
+      const crossDetail = await attEmpBClient.request('GET', `/api/v1/attendance/requests/${requestA1Id}`);
+      assert.equal(crossDetail.status, 404);
+      const crossList = await attEmpBClient.request('GET', '/api/v1/attendance/requests?limit=100');
+      assert.equal(crossList.status, 200);
+      assert(!crossList.json.data.items.some((r: any) => r.id === requestA1Id));
+      assert.equal((await attEmpAClient.request('GET', `/api/v1/attendance/requests/${requestA1Id}/audit-logs`)).status, 403);
+    });
+
+    await t.test('Phase 13: Owner independent approval, rejection creates no attendance and concurrent approvals are safe', async () => {
+      assert(attHrClient && attEmpBClient);
+      // Owner independently approves HR's own request (independent of HR decision authority).
+      const approveHr = await owner.request('POST',
+        `/api/v1/attendance/requests/${requestHrId}/decision`, { decision: 'APPROVED' },
+        { 'Idempotency-Key': `att-hr-owner-${unique}` });
+      assert.equal(approveHr.status, 200, JSON.stringify(approveHr.json));
+      assert.equal(approveHr.json.data.request.decidedBy, createdUserIds[0]);
+      assert.equal(approveHr.json.data.request.decidedByRole, 'SUPER_ADMIN');
+      assert.equal(approveHr.json.data.attendanceDay.status, 'PRESENT');
+
+      // Employee B submits with an attendance evidence attachment.
+      const evidenceKey = `employees/${outsideEmployeeId}/${randomUUID()}.pdf`;
+      const evidence = await prisma.document.create({
+        data: {
+          employeeId: outsideEmployeeId, kind: 'ATTENDANCE_EVIDENCE', s3Key: evidenceKey,
+          storageProvider: 's3', originalName: 'gate-register.pdf', mimeType: 'application/pdf',
+          sizeBytes: 1024, uploadedBy: attEmpBUserId,
+        },
+      });
+      const submitB1 = await attEmpBClient.request('POST', '/api/v1/attendance/requests', {
+        requestType: 'MISSED_CHECK_IN', attendanceDate: attendanceToday,
+        checkInTime: '09:15', checkOutTime: '18:00', reason: `Gate register missed entry ${unique}`,
+        attachmentDocumentId: evidence.id,
+      }, { 'Idempotency-Key': `att-b1-${unique}` });
+      assert.equal(submitB1.status, 201, JSON.stringify(submitB1.json));
+      requestB1Id = submitB1.json.data.id;
+      assert.equal(submitB1.json.data.computedStatus, 'PRESENT');
+      assert.equal(submitB1.json.data.computedWorkedMinutes, 465);
+
+      // Rejection requires a reason; rejected requests never create official attendance.
+      const noReason = await attHrClient.request('POST',
+        `/api/v1/attendance/requests/${requestB1Id}/decision`, { decision: 'REJECTED' },
+        { 'Idempotency-Key': `att-b1-noreason-${unique}` });
+      assert.equal(noReason.status, 400, JSON.stringify(noReason.json));
+      assert.equal(noReason.json.code, 'VALIDATION_ERROR');
+      const rejectReason = 'Gate register proof does not match requested time';
+      const rejectB1 = await attHrClient.request('POST',
+        `/api/v1/attendance/requests/${requestB1Id}/decision`, { decision: 'REJECTED', reason: rejectReason },
+        { 'Idempotency-Key': `att-b1-rej-${unique}` });
+      assert.equal(rejectB1.status, 200, JSON.stringify(rejectB1.json));
+      assert.equal(rejectB1.json.data.request.status, 'REJECTED');
+      assert.equal(rejectB1.json.data.request.decisionReason, rejectReason);
+      assert.equal(rejectB1.json.data.attendanceDay, null);
+      assert.equal(await prisma.attendanceDay.count({
+        where: { employeeId: outsideEmployeeId, workDate: istDateAsUtcDate(attendanceToday) },
+      }), 0);
+      const b1Audit = await prisma.attendanceAuditLog.findMany({
+        where: { requestId: requestB1Id }, orderBy: { id: 'asc' },
+      });
+      assert.deepEqual(b1Audit.map((a) => a.action), ['SUBMITTED', 'REJECTED']);
+      assert.equal(b1Audit[1]!.rejectionReason, rejectReason);
+      assert.equal(b1Audit[1]!.approverRole, 'HR_ADMIN');
+      assert.equal(b1Audit[1]!.updatedValuesJson, null);
+      const bDash = await attEmpBClient.request('GET', '/api/v1/attendance/me/dashboard');
+      assert.equal(bDash.status, 200);
+      assert(bDash.json.data.recentRequests.some((r: any) =>
+        r.id === requestB1Id && r.status === 'REJECTED' && r.decisionReason === rejectReason));
+      assert.equal(bDash.json.data.today, null);
+
+      // Employee B can re-submit after rejection (only pending rows are unique).
+      const submitB2 = await attEmpBClient.request('POST', '/api/v1/attendance/requests', {
+        requestType: 'MISSED_CHECK_OUT', attendanceDate: attendanceToday,
+        checkInTime: '09:00', checkOutTime: '13:00', reason: `Left early for appointment ${unique}`,
+      }, { 'Idempotency-Key': `att-b2-${unique}` });
+      assert.equal(submitB2.status, 201, JSON.stringify(submitB2.json));
+      requestB2Id = submitB2.json.data.id;
+      assert.equal(submitB2.json.data.computedStatus, 'HALF_DAY');
+      assert.equal(submitB2.json.data.computedWorkedMinutes, 180);
+
+      // Submitted core fields are frozen even while PENDING.
+      await assert.rejects(
+        () => prisma.$executeRawUnsafe(`UPDATE "AttendanceRequest" SET "reason" = 'tampered' WHERE "id" = $1`, requestB2Id),
+        /submitted fields are immutable/,
+      );
+
+      // Concurrent Owner + HR approvals: exactly one wins atomically, the other gets 409.
+      const [r1, r2] = await Promise.all([
+        owner.request('POST', `/api/v1/attendance/requests/${requestB2Id}/decision`, { decision: 'APPROVED' },
+          { 'Idempotency-Key': `att-b2-owner-${unique}` }),
+        attHrClient.request('POST', `/api/v1/attendance/requests/${requestB2Id}/decision`, { decision: 'APPROVED' },
+          { 'Idempotency-Key': `att-b2-hr-${unique}` }),
+      ]);
+      assert.deepEqual([r1.status, r2.status].sort((a, b) => a - b), [200, 409],
+        JSON.stringify([r1.json, r2.json]));
+      const decidedB2 = await prisma.attendanceRequest.findUniqueOrThrow({ where: { id: requestB2Id } });
+      assert.equal(decidedB2.status, 'APPROVED');
+      assert.equal(decidedB2.decidedBy, r1.status === 200 ? createdUserIds[0] : attHrUserId);
+      const b2Audit = await prisma.attendanceAuditLog.findMany({ where: { requestId: requestB2Id } });
+      assert.equal(b2Audit.filter((a) => a.action === 'SUBMITTED').length, 1);
+      assert.equal(b2Audit.filter((a) => a.action === 'APPROVED').length, 1);
+      assert.equal(await prisma.attendanceDay.count({
+        where: { employeeId: outsideEmployeeId, workDate: istDateAsUtcDate(attendanceToday) },
+      }), 1);
+    });
+
+    await t.test('Phase 13: attendance evidence upload auth, private signed download and audit', async () => {
+      assert(attEmpAClient && attEmpBClient && attEmpCClient && attHrClient);
+      const original = {
+        bucket: env.S3_BUCKET, endpoint: env.S3_ENDPOINT, access: env.S3_ACCESS_KEY_ID,
+        secret: env.S3_SECRET_ACCESS_KEY, provider: env.DOCUMENT_STORAGE_PROVIDER,
+      };
+      env.S3_BUCKET = 'test-private-attendance';
+      env.S3_ENDPOINT = 'https://s3.test.local';
+      env.S3_ACCESS_KEY_ID = 'test-key';
+      env.S3_SECRET_ACCESS_KEY = 'test-secret';
+      env.DOCUMENT_STORAGE_PROVIDER = 's3';
+      try {
+        const presign = await attEmpAClient.request('POST', '/api/v1/attendance/attachments/presign', {
+          mimeType: 'application/pdf', sizeBytes: 1024,
+        });
+        assert.equal(presign.status, 200, JSON.stringify(presign.json));
+        assert.equal(presign.json.data.provider, 's3');
+        assert(presign.json.data.storageKey.startsWith(`employees/${employeeId}/`));
+        assert.match(presign.json.data.uploadUrl, /X-Amz-Expires=120/);
+
+        const badMime = await attEmpAClient.request('POST', '/api/v1/attendance/attachments/presign', {
+          mimeType: 'application/x-msdownload', sizeBytes: 1024,
+        });
+        assert.equal(badMime.status, 400);
+
+        const noLinkPresign = await attEmpCClient.request('POST', '/api/v1/attendance/attachments/presign', {
+          mimeType: 'application/pdf', sizeBytes: 1024,
+        });
+        assert.equal(noLinkPresign.status, 403);
+        assert.equal(noLinkPresign.json.code, 'EMPLOYEE_LINK_REQUIRED');
+
+        // Another employee cannot confirm an upload key bound to Employee A's prefix.
+        const wrongOwnerConfirm = await attEmpBClient.request('POST', '/api/v1/attendance/attachments/confirm', {
+          provider: 's3', storageKey: presign.json.data.storageKey,
+          mimeType: 'application/pdf', sizeBytes: 1024,
+        }, { 'Idempotency-Key': `att-confirm-wrong-${unique}` });
+        assert.equal(wrongOwnerConfirm.status, 400, JSON.stringify(wrongOwnerConfirm.json));
+
+        // Private evidence download: owner/HR+audit, own employee allowed, other employee 404.
+        const ownerDownload = await owner.request('GET', `/api/v1/attendance/requests/${requestB1Id}/attachment`);
+        assert.equal(ownerDownload.status, 200, JSON.stringify(ownerDownload.json));
+        assert.equal(ownerDownload.json.data.expiresInSeconds, 180);
+        assert.match(ownerDownload.json.data.downloadUrl, /^https:\/\/s3\.test\.local\//);
+        assert.equal(ownerDownload.json.data.originalName, 'gate-register.pdf');
+        assert(await prisma.auditLog.findFirst({
+          where: { action: 'attendance_attachment_viewed', entityId: requestB1Id },
+        }));
+        assert.equal((await attEmpAClient.request('GET',
+          `/api/v1/attendance/requests/${requestB1Id}/attachment`)).status, 404);
+        const ownDownload = await attEmpBClient.request('GET',
+          `/api/v1/attendance/requests/${requestB1Id}/attachment`);
+        assert.equal(ownDownload.status, 200, JSON.stringify(ownDownload.json));
+
+        // HR without MFA is blocked from attendance evidence.
+        await prisma.user.update({ where: { id: attHrUserId }, data: { mfaEnabled: false } });
+        try {
+          const hrNoMfa = await attHrClient.request('GET',
+            `/api/v1/attendance/requests/${requestB1Id}/attachment`);
+          assert.equal(hrNoMfa.status, 403);
+          assert.equal(hrNoMfa.json.code, 'MFA_SETUP_REQUIRED');
+        } finally {
+          await prisma.user.update({ where: { id: attHrUserId }, data: { mfaEnabled: true } });
+        }
+      } finally {
+        env.S3_BUCKET = original.bucket;
+        env.S3_ENDPOINT = original.endpoint;
+        env.S3_ACCESS_KEY_ID = original.access;
+        env.S3_SECRET_ACCESS_KEY = original.secret;
+        env.DOCUMENT_STORAGE_PROVIDER = original.provider;
+      }
+    });
+
+    await t.test('Phase 13: finalized payroll requires Owner override and is never silently recalculated', async () => {
+      assert(attEmpAClient && attHrClient);
+      const createRun = await owner.request('POST', '/api/v1/payroll/runs', {
+        periodMonth: attendanceMonth,
+      }, { 'Idempotency-Key': `att-payroll-run-${unique}` });
+      assert.equal(createRun.status, 202, JSON.stringify(createRun.json));
+      const protectedRunId = createRun.json.data.id as string;
+      createdRunIds.push(protectedRunId);
+      await prisma.payrollRun.update({
+        where: { id: protectedRunId },
+        data: { status: 'HR_VERIFIED', verifiedBy: attHrUserId },
+      });
+
+      const submitA2 = await attEmpAClient.request('POST', '/api/v1/attendance/requests', {
+        requestType: 'ATTENDANCE_CORRECTION', attendanceDate: attendanceToday,
+        checkInTime: '09:30', checkOutTime: '17:00', reason: `Correction after gate outage ${unique}`,
+      }, { 'Idempotency-Key': `att-a2-${unique}` });
+      assert.equal(submitA2.status, 201, JSON.stringify(submitA2.json));
+      requestA2Id = submitA2.json.data.id;
+      assert.equal(submitA2.json.data.computedStatus, 'LATE');
+
+      // HR cannot modify attendance touching a non-DRAFT payroll period.
+      const hrProtected = await attHrClient.request('POST',
+        `/api/v1/attendance/requests/${requestA2Id}/decision`, { decision: 'APPROVED' },
+        { 'Idempotency-Key': `att-a2-hr-${unique}` });
+      assert.equal(hrProtected.status, 403, JSON.stringify(hrProtected.json));
+
+      // Owner must provide an explicit override flag AND a reason (min 10 chars).
+      const noOverride = await owner.request('POST',
+        `/api/v1/attendance/requests/${requestA2Id}/decision`, { decision: 'APPROVED' },
+        { 'Idempotency-Key': `att-a2-nooverride-${unique}` });
+      assert.equal(noOverride.status, 409, JSON.stringify(noOverride.json));
+      assert.equal(noOverride.json.code, 'PAYROLL_PROTECTED');
+
+      const shortReason = await owner.request('POST',
+        `/api/v1/attendance/requests/${requestA2Id}/decision`,
+        { decision: 'APPROVED', payrollOverride: true, payrollOverrideReason: 'short' },
+        { 'Idempotency-Key': `att-a2-short-${unique}` });
+      assert.equal(shortReason.status, 400, JSON.stringify(shortReason.json));
+      assert.equal(shortReason.json.code, 'VALIDATION_ERROR');
+
+      const overrideReason = `Owner approved post-payroll correction ${unique}`;
+      const override = await owner.request('POST',
+        `/api/v1/attendance/requests/${requestA2Id}/decision`,
+        { decision: 'APPROVED', payrollOverride: true, payrollOverrideReason: overrideReason },
+        { 'Idempotency-Key': `att-a2-owner-${unique}` });
+      assert.equal(override.status, 200, JSON.stringify(override.json));
+      assert.equal(override.json.data.request.status, 'APPROVED');
+      assert.equal(override.json.data.request.payrollOverride, true);
+      assert.equal(override.json.data.request.payrollOverrideReason, overrideReason);
+      assert.equal(override.json.data.request.decidedByRole, 'SUPER_ADMIN');
+      assert.equal(override.json.data.attendanceDay.status, 'LATE');
+      assert.equal(override.json.data.attendanceDay.isCorrected, true);
+
+      // Finalized payroll run remains untouched (no items, status unchanged, processing is a no-op).
+      const runAfter = await prisma.payrollRun.findUniqueOrThrow({ where: { id: protectedRunId } });
+      assert.equal(runAfter.status, 'HR_VERIFIED');
+      assert.equal(runAfter.totalAmount.toString(), '0');
+      assert.equal(await prisma.payrollItem.count({ where: { payrollRunId: protectedRunId } }), 0);
+      assert.equal(await processPayrollRun(protectedRunId), 0);
+
+      const a2Audit = await prisma.attendanceAuditLog.findMany({
+        where: { requestId: requestA2Id }, orderBy: { id: 'asc' },
+      });
+      assert.deepEqual(a2Audit.map((a) => a.action), ['SUBMITTED', 'APPROVED_PAYROLL_OVERRIDE']);
+      assert.equal((a2Audit[0]!.originalValuesJson as any).status, 'PRESENT');
+      assert.equal((a2Audit[1]!.updatedValuesJson as any).status, 'LATE');
+      assert.equal(a2Audit[1]!.approverUserId, createdUserIds[0]);
+      assert(await prisma.auditLog.findFirst({
+        where: { action: 'attendance_request_approved', entityId: requestA2Id },
+      }));
+
+      const daysAfter = await owner.request('GET',
+        `/api/v1/attendance/days?from=${attendanceToday}&to=${attendanceToday}&employeeId=${employeeId}`);
+      assert.equal(daysAfter.status, 200);
+      const dayRow = daysAfter.json.data.find((d: any) => d.employeeId === employeeId);
+      assert.equal(dayRow.status, 'LATE');
+      assert.equal(dayRow.isCorrected, true);
+
+      // Remove the temporary run so Phase 7 can create the period's run cleanly.
+      await prisma.payrollRun.delete({ where: { id: protectedRunId } });
+    });
+
+    await t.test('Phase 13: deadline scanner queues approaching/expired notifications idempotently', async () => {
+      const approaching = await scanAttendanceDeadlines(new Date('2026-12-22T16:00:00.000Z'));
+      assert(approaching.approachingQueued >= 1, JSON.stringify(approaching));
+      assert(await notificationJob(`attendance-approaching:${employeeId}:2026-12-21`));
+      await scanAttendanceDeadlines(new Date('2026-12-22T16:00:00.000Z'));
+      const queued = await getQueue('notification-deliver').getJobs(['waiting', 'delayed']);
+      const approachingEvents = queued
+        .map((j) => (j.data as any)?.payload?.eventId ?? (j.data as any)?.eventId)
+        .filter((e): e is string => typeof e === 'string' && e.startsWith('attendance-approaching:'));
+      assert.equal(new Set(approachingEvents).size, approachingEvents.length,
+        'deadline scan notifications must be idempotent');
+
+      const expired = await scanAttendanceDeadlines(new Date('2026-12-21T16:00:00.000Z'));
+      assert(expired.expiredQueued >= 1, JSON.stringify(expired));
+      assert(await notificationJob(`attendance-window-expired:${employeeId}:2026-12-19`));
+
+      // Keep Phase 7 payroll scoped to the two employees that have salary structures.
+      await prisma.employee.update({ where: { id: attHrEmployeeId }, data: { status: 'OFFBOARDED' } });
+    });
+
+    await t.test('Phase 13: HR dashboard filters, pagination, MFA gate and RBAC boundaries', async () => {
+      assert(attHrClient && attEmpAClient && managerClient);
+      const submitA3 = await attEmpAClient.request('POST', '/api/v1/attendance/requests', {
+        requestType: 'MISSED_CHECK_OUT', attendanceDate: attendanceToday,
+        checkInTime: '09:00', checkOutTime: '17:00', reason: `Missed check-out pending review ${unique}`,
+      }, { 'Idempotency-Key': `att-a3-${unique}` });
+      assert.equal(submitA3.status, 201, JSON.stringify(submitA3.json));
+      requestA3Id = submitA3.json.data.id;
+
+      // Unauthenticated and non-privileged access is blocked server-side.
+      const anon = await fetch(`${base}/api/v1/attendance/requests`);
+      assert.equal(anon.status, 401);
+      const empHrDash = await attEmpAClient.request('GET', '/api/v1/attendance/dashboard');
+      assert.equal(empHrDash.status, 403);
+      const empDecide = await attEmpAClient.request('POST',
+        `/api/v1/attendance/requests/${requestA3Id}/decision`, { decision: 'APPROVED' },
+        { 'Idempotency-Key': `att-a3-empdec-${unique}` });
+      assert.equal(empDecide.status, 403);
+      const empShift = await attEmpAClient.request('POST', '/api/v1/attendance/shifts', {
+        name: `Forbidden-${unique}`, startTime: '09:00', endTime: '18:00',
+        graceMinutes: 15, breakMinutes: 60, weeklyOffDays: [0], effectiveFrom: '2026-01-01',
+      }, { 'Idempotency-Key': `att-emp-shift-${unique}` });
+      assert.equal(empShift.status, 403);
+      assert.equal((await managerClient.request('GET',
+        `/api/v1/attendance/requests/${requestA3Id}`)).status, 404);
+
+      // HR without MFA cannot use review/dashboard/decision endpoints.
+      await prisma.user.update({ where: { id: attHrUserId }, data: { mfaEnabled: false } });
+      try {
+        const noMfaDash = await attHrClient.request('GET', '/api/v1/attendance/dashboard');
+        assert.equal(noMfaDash.status, 403);
+        assert.equal(noMfaDash.json.code, 'MFA_SETUP_REQUIRED');
+        const noMfaDecision = await attHrClient.request('POST',
+          `/api/v1/attendance/requests/${requestA3Id}/decision`, { decision: 'APPROVED' },
+          { 'Idempotency-Key': `att-a3-nomfa-${unique}` });
+        assert.equal(noMfaDecision.status, 403);
+        assert.equal(noMfaDecision.json.code, 'MFA_SETUP_REQUIRED');
+      } finally {
+        await prisma.user.update({ where: { id: attHrUserId }, data: { mfaEnabled: true } });
+      }
+
+      const hrDash = await attHrClient.request('GET', '/api/v1/attendance/dashboard');
+      assert.equal(hrDash.status, 200, JSON.stringify(hrDash.json));
+      const counts = hrDash.json.data.counts;
+      assert(counts.pending >= 1, JSON.stringify(counts));
+      assert(counts.submittedToday >= 6, JSON.stringify(counts));
+      assert(counts.approved >= 4, JSON.stringify(counts));
+      assert(counts.rejected >= 1, JSON.stringify(counts));
+      assert(counts.todayApproved >= 4, JSON.stringify(counts));
+      assert(counts.todayRejected >= 1, JSON.stringify(counts));
+      assert(counts.expiredWindows >= 1, JSON.stringify(counts));
+
+      const ownerList = await owner.request('GET', '/api/v1/attendance/requests?limit=100');
+      assert.equal(ownerList.status, 200);
+      assert(ownerList.json.data.items.length >= 6);
+
+      const byEmployee = await owner.request('GET',
+        `/api/v1/attendance/requests?status=APPROVED&employee=${encodeURIComponent(`SW-${unique}`)}&limit=100`);
+      assert.equal(byEmployee.status, 200, JSON.stringify(byEmployee.json));
+      assert.equal(byEmployee.json.data.total, 2);
+      assert(byEmployee.json.data.items.every((i: any) => i.employeeId === employeeId));
+
+      const byDept = await owner.request('GET',
+        `/api/v1/attendance/requests?departmentId=${otherDeptId}&status=APPROVED&limit=100`);
+      assert.equal(byDept.status, 200);
+      assert(byDept.json.data.total >= 1);
+      assert(byDept.json.data.items.every((i: any) => i.employee.departmentId === otherDeptId));
+
+      const byDateType = await owner.request('GET',
+        `/api/v1/attendance/requests?date=${attendanceToday}&type=ATTENDANCE_CORRECTION&status=APPROVED&limit=100`);
+      assert.equal(byDateType.status, 200);
+      assert(byDateType.json.data.items.some((i: any) => i.id === requestA2Id));
+
+      const byApprover = await owner.request('GET',
+        `/api/v1/attendance/requests?status=APPROVED&approver=${encodeURIComponent('Test Owner')}&limit=100`);
+      assert.equal(byApprover.status, 200);
+      assert(byApprover.json.data.total >= 2);
+      assert(byApprover.json.data.items.every((i: any) => i.approver?.fullName === 'Test Owner'));
+
+      const rejectedRange = await owner.request('GET',
+        `/api/v1/attendance/requests?status=REJECTED&from=${attendanceToday}&to=${attendanceToday}&limit=100`);
+      assert.equal(rejectedRange.status, 200);
+      assert(rejectedRange.json.data.items.some((i: any) => i.id === requestB1Id));
+
+      const page1 = await owner.request('GET', '/api/v1/attendance/requests?status=APPROVED&limit=1&page=1');
+      const page2 = await owner.request('GET', '/api/v1/attendance/requests?status=APPROVED&limit=1&page=2');
+      assert.equal(page1.status, 200);
+      assert.equal(page1.json.data.items.length, 1);
+      assert(page1.json.data.total >= 4);
+      assert.equal(page1.json.data.totalPages, page1.json.data.total);
+      assert.equal(page2.json.data.items.length, 1);
+      assert.notEqual(page1.json.data.items[0].id, page2.json.data.items[0].id);
+
+      const badRange = await owner.request('GET',
+        `/api/v1/attendance/requests?from=${attendanceToday}&to=${expiredDate}`);
+      assert.equal(badRange.status, 400);
+
+      // Employee list is strictly self-scoped.
+      const empAList = await attEmpAClient.request('GET', '/api/v1/attendance/requests?limit=100');
+      assert.equal(empAList.status, 200);
+      assert(empAList.json.data.items.length >= 3);
+      assert(empAList.json.data.items.every((r: any) => r.employeeId === employeeId));
+      assert(empAList.json.data.items.some((r: any) => r.id === requestA3Id && r.status === 'PENDING'));
     });
 
     let leaveTypeId = '';
@@ -635,13 +1256,23 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
         { ...structureBody, employeeId }, { 'Idempotency-Key': `struct-overlap-${unique}` });
       assert.equal(overlapStructure.status, 409);
 
+      // Unapproved attendance placeholders block payroll (approved-only policy).
+      const placeholder = await prisma.attendanceDay.create({
+        data: {
+          employeeId, workDate: istDateAsUtcDate(expiredDate), status: 'PENDING_CORRECTION',
+          workedMinutes: 0, overtimeMinutes: 0, source: 'manual',
+        },
+      });
+      try {
+        await assert.rejects(() => processPayrollRun(phase7RunId), /pending corrections/);
+      } finally {
+        await prisma.attendanceDay.delete({ where: { id: placeholder.id } });
+      }
+
       // Fail closed: attendance must be finalized for every working day.
       await assert.rejects(() => processPayrollRun(phase7RunId), /Attendance not finalized/);
 
       // Reset any earlier-phase attendance rows in this period to deterministic payroll inputs.
-      await prisma.attendanceCorrection.deleteMany({
-        where: { attendanceDay: { employeeId: { in: createdEmployeeIds }, workDate: { gte: start, lte: end } } },
-      });
       await prisma.attendanceDay.deleteMany({
         where: { employeeId: { in: createdEmployeeIds }, workDate: { gte: start, lte: end } },
       });
@@ -943,15 +1574,9 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
     setReportStorageAdapter(null);
     const exportKeys = await redis.keys('export:*');
     if (exportKeys.length) await redis.del(...exportKeys);
-    // Remove only rows created by this test; audit logs remain append-only.
-    const daysToDelete = await prisma.attendanceDay.findMany({
-      where: { employeeId: { in: createdEmployeeIds } }, select: { id: true },
-    });
-    await prisma.attendanceCorrection.deleteMany({ where: { attendanceDayId: { in: daysToDelete.map((d) => d.id) } } });
+    // Remove only rows created by this test; attendance audit logs remain append-only.
+    await prisma.attendanceRequest.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });
     await prisma.attendanceDay.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });
-    await prisma.biometricRawEvent.deleteMany({ where: { deviceId: { in: createdDeviceIds } } });
-    await prisma.deviceSyncRun.deleteMany({ where: { deviceId: { in: createdDeviceIds } } });
-    await prisma.device.deleteMany({ where: { id: { in: createdDeviceIds } } });
     await prisma.shift.deleteMany({ where: { id: { in: createdShiftIds } } });
     await prisma.holiday.deleteMany({ where: { id: { in: createdHolidayIds } } });
     await prisma.leaveRequest.deleteMany({ where: { employeeId: { in: createdEmployeeIds } } });

@@ -307,6 +307,12 @@ model AttendanceRequest {
   computedStatus          AttendanceStatus
   computedWorkedMinutes   Int                     @default(0)
   computedOvertimeMinutes Int                     @default(0)
+  approvedCheckInUtc      DateTime?
+  approvedCheckOutUtc     DateTime?
+  approvedStatus          AttendanceStatus?
+  approvedWorkedMinutes   Int?
+  approvedOvertimeMinutes Int?
+  isPartiallyApproved     Boolean                 @default(false)
   windowDeadlineUtc       DateTime
   submittedBy             String
   submittedAt             DateTime                @default(now())

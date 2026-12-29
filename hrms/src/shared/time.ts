@@ -39,6 +39,12 @@ export function istDateKey(utc: Date): string {
   return shifted.toISOString().slice(0, 10);
 }
 
+/** IST wall-clock time as HH:mm (24-hour), suitable for HTML time inputs and API resubmission. */
+export function istTimeHm(utc: Date): string {
+  const shifted = new Date(utc.getTime() + IST_OFFSET_MINUTES * 60_000);
+  return shifted.toISOString().slice(11, 16);
+}
+
 /** 0 = Sunday .. 6 = Saturday, in IST calendar. */
 export function istWeekday(dateKey: string): number {
   return new Date(`${dateKey}T00:00:00.000Z`).getUTCDay();

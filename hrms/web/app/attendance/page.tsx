@@ -38,6 +38,12 @@ interface AttendanceRequestRow {
   computedStatus: string;
   computedWorkedMinutes: number;
   computedOvertimeMinutes: number;
+  approvedCheckInUtc: string | null;
+  approvedCheckOutUtc: string | null;
+  approvedStatus: string | null;
+  approvedWorkedMinutes: number | null;
+  approvedOvertimeMinutes: number | null;
+  isPartiallyApproved: boolean;
   windowDeadlineUtc: string;
   submittedAt: string;
   decidedBy: string | null;
@@ -168,6 +174,11 @@ const DAY_LABEL: Record<string, string> = {
   EARLY_DEPARTURE: 'Early', LEAVE: 'Leave', WEEKLY_OFF: 'Off', HOLIDAY: 'Holiday',
 };
 
+function requestStatusLabel(r: AttendanceRequestRow): string {
+  if (r.status === 'APPROVED' && r.isPartiallyApproved) return 'Partially Approved';
+  return STATUS_LABEL[r.status] ?? r.status;
+}
+
 function statusClass(status: string): string {
   switch (status) {
     case 'PRESENT': return 'bg-emerald-50 text-emerald-700 border-emerald-200';
@@ -183,8 +194,14 @@ function statusClass(status: string): string {
 }
 
 function formatIstTime(iso: string | null): string {
-  if (!iso) return '—';
+  if (!iso) return '-';
   return new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(iso));
+}
+
+function istHmFromIso(iso: string | null): string {
+  if (!iso) return '';
+  const shifted = new Date(new Date(iso).getTime() + 330 * 60_000);
+  return `${String(shifted.getUTCHours()).padStart(2, '0')}:${String(shifted.getUTCMinutes()).padStart(2, '0')}`;
 }
 
 function formatIstDateTime(iso: string | null): string {
@@ -257,6 +274,8 @@ export default function AttendancePage() {
   const [reviewRequest, setReviewRequest] = useState<AttendanceRequestRow | null>(null);
   const [decision, setDecision] = useState<'APPROVED' | 'REJECTED'>('APPROVED');
   const [decisionReason, setDecisionReason] = useState('');
+  const [approvedCheckInTime, setApprovedCheckInTime] = useState('');
+  const [approvedCheckOutTime, setApprovedCheckOutTime] = useState('');
   const [payrollOverride, setPayrollOverride] = useState(false);
   const [payrollOverrideReason, setPayrollOverrideReason] = useState('');
   const [auditLogs, setAuditLogs] = useState<AuditRow[] | null>(null);
@@ -386,18 +405,35 @@ export default function AttendancePage() {
     try {
       const body: Record<string, unknown> = { decision };
       if (decisionReason.trim()) body.reason = decisionReason.trim();
-      if (decision === 'APPROVED' && payrollOverride) {
-        body.payrollOverride = true;
-        body.payrollOverrideReason = payrollOverrideReason.trim();
+      if (decision === 'APPROVED') {
+        const requestedIn = istHmFromIso(reviewRequest.requestedCheckInUtc);
+        const requestedOut = istHmFromIso(reviewRequest.requestedCheckOutUtc);
+        if (approvedCheckInTime && approvedCheckOutTime
+          && (approvedCheckInTime !== requestedIn || approvedCheckOutTime !== requestedOut)) {
+          body.approvedCheckInTime = approvedCheckInTime;
+          body.approvedCheckOutTime = approvedCheckOutTime;
+        }
+        if (payrollOverride) {
+          body.payrollOverride = true;
+          body.payrollOverrideReason = payrollOverrideReason.trim();
+        }
       }
-      await apiFetch(`/attendance/requests/${reviewRequest.id}/decision`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': crypto.randomUUID() },
-        body: JSON.stringify(body),
-      });
-      setNotice(`Request ${decision === 'APPROVED' ? 'approved' : 'rejected'}.`);
+      const result = await apiFetch<{ request: AttendanceRequestRow }>(
+        `/attendance/requests/${reviewRequest.id}/decision`,
+        {
+          method: 'POST',
+          headers: { 'Idempotency-Key': crypto.randomUUID() },
+          body: JSON.stringify(body),
+        },
+      );
+      const decidedRequest = result.request;
+      setNotice(decidedRequest.status === 'APPROVED' && decidedRequest.isPartiallyApproved
+        ? `Request partially approved for ${formatIstTime(decidedRequest.approvedCheckInUtc)}-${formatIstTime(decidedRequest.approvedCheckOutUtc)} IST.`
+        : `Request ${decision === 'APPROVED' ? 'approved' : 'rejected'}.`);
       setReviewRequest(null);
       setDecisionReason('');
+      setApprovedCheckInTime('');
+      setApprovedCheckOutTime('');
       setPayrollOverride(false);
       setPayrollOverrideReason('');
       setAuditLogs(null);
@@ -433,6 +469,8 @@ export default function AttendancePage() {
     setReviewRequest(row);
     setDecision('APPROVED');
     setDecisionReason('');
+    setApprovedCheckInTime(istHmFromIso(row.requestedCheckInUtc));
+    setApprovedCheckOutTime(istHmFromIso(row.requestedCheckOutUtc));
     setPayrollOverride(false);
     setPayrollOverrideReason('');
     setAuditLogs(null);
@@ -703,11 +741,11 @@ export default function AttendancePage() {
                       {r.attendanceDate} · {REQUEST_TYPE_LABEL[r.requestType] ?? r.requestType}
                     </span>
                     <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusClass(r.status)}`}>
-                      {STATUS_LABEL[r.status] ?? r.status}
+                      {requestStatusLabel(r)}
                     </span>
                   </div>
                   <p className="mt-1 text-navy/70">
-                    Requested: {formatIstTime(r.requestedCheckInUtc)}–{formatIstTime(r.requestedCheckOutUtc)} IST ·
+                    Requested: {formatIstTime(r.requestedCheckInUtc)}-{formatIstTime(r.requestedCheckOutUtc)} IST ·
                     Computed: {STATUS_LABEL[r.computedStatus] ?? r.computedStatus} · {formatMinutes(r.computedWorkedMinutes)}
                     {r.computedOvertimeMinutes ? ` (OT ${formatMinutes(r.computedOvertimeMinutes)})` : ''}
                   </p>
@@ -719,10 +757,18 @@ export default function AttendancePage() {
                     </p>
                   ) : null}
                   {r.status === 'APPROVED' ? (
-                    <p className="mt-1 text-emerald-700">
-                      Approved {r.decidedAt ? `on ${formatIstDateTime(r.decidedAt)} IST` : ''}
-                      {r.decisionReason ? ` — ${r.decisionReason}` : ''}
-                    </p>
+                    <div className="mt-1 rounded bg-emerald-50 px-2 py-1 text-emerald-800">
+                      <p>
+                        {r.isPartiallyApproved ? 'Partially approved' : 'Approved'} for{' '}
+                        {formatIstTime(r.approvedCheckInUtc ?? r.requestedCheckInUtc)}-{formatIstTime(r.approvedCheckOutUtc ?? r.requestedCheckOutUtc)} IST ·
+                        {' '}{STATUS_LABEL[r.approvedStatus ?? r.computedStatus] ?? (r.approvedStatus ?? r.computedStatus)} ·
+                        {' '}{formatMinutes(r.approvedWorkedMinutes ?? r.computedWorkedMinutes)}
+                      </p>
+                      <p className="mt-0.5">
+                        Approved {r.decidedAt ? `on ${formatIstDateTime(r.decidedAt)} IST` : ''}
+                        {r.decisionReason ? ` - ${r.decisionReason}` : ''}
+                      </p>
+                    </div>
                   ) : null}
                   <p className="mt-1 text-navy/50">
                     Submitted {formatIstDateTime(r.submittedAt)} IST · Window deadline {formatIstDateTime(r.windowDeadlineUtc)} IST
@@ -813,20 +859,42 @@ export default function AttendancePage() {
                 <h3 className="text-sm font-semibold text-navy">
                   {reviewRequest.status === 'PENDING' ? 'Review request' : 'Request details'}: {reviewRequest.employee?.fullName} ({reviewRequest.employee?.employeeCode})
                 </h3>
-                <button type="button" className="btn-secondary !px-2.5 !py-1 text-xs" onClick={() => { setReviewRequest(null); setAuditLogs(null); }}>Close</button>
+                <div className="flex flex-wrap gap-2">
+                  {reviewRequest.hasAttachment || reviewRequest.attachment ? (
+                    <button type="button" className="btn-secondary !px-2.5 !py-1 text-xs" onClick={() => void openAttachment(reviewRequest.id)}>
+                      Open evidence
+                    </button>
+                  ) : null}
+                  <button type="button" className="btn-secondary !px-2.5 !py-1 text-xs" onClick={() => { setReviewRequest(null); setAuditLogs(null); }}>Close</button>
+                </div>
               </div>
               <div className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
                 <p><strong>Date:</strong> {reviewRequest.attendanceDate}</p>
                 <p><strong>Type:</strong> {REQUEST_TYPE_LABEL[reviewRequest.requestType] ?? reviewRequest.requestType}</p>
-                <p><strong>Requested (IST):</strong> {formatIstTime(reviewRequest.requestedCheckInUtc)}–{formatIstTime(reviewRequest.requestedCheckOutUtc)}</p>
+                <p><strong>Requested (IST):</strong> {formatIstTime(reviewRequest.requestedCheckInUtc)}-{formatIstTime(reviewRequest.requestedCheckOutUtc)}</p>
                 <p><strong>Computed status:</strong> {STATUS_LABEL[reviewRequest.computedStatus] ?? reviewRequest.computedStatus} · {formatMinutes(reviewRequest.computedWorkedMinutes)}</p>
+                {reviewRequest.status === 'APPROVED' ? (
+                  <p className="sm:col-span-2 text-emerald-800">
+                    <strong>Approved (IST):</strong>{' '}
+                    {formatIstTime(reviewRequest.approvedCheckInUtc ?? reviewRequest.requestedCheckInUtc)}-{formatIstTime(reviewRequest.approvedCheckOutUtc ?? reviewRequest.requestedCheckOutUtc)} ·
+                    {' '}{STATUS_LABEL[reviewRequest.approvedStatus ?? reviewRequest.computedStatus] ?? (reviewRequest.approvedStatus ?? reviewRequest.computedStatus)} ·
+                    {' '}{formatMinutes(reviewRequest.approvedWorkedMinutes ?? reviewRequest.computedWorkedMinutes)}
+                    {reviewRequest.isPartiallyApproved ? ' · Partial approval (times adjusted from request)' : ''}
+                  </p>
+                ) : null}
                 <p className="sm:col-span-2"><strong>Reason:</strong> {reviewRequest.reason}</p>
                 <p><strong>Submitted:</strong> {formatIstDateTime(reviewRequest.submittedAt)} IST</p>
                 <p><strong>Window deadline:</strong> {formatIstDateTime(reviewRequest.windowDeadlineUtc)} IST</p>
+                {reviewRequest.status === 'PENDING' ? (
+                  <p className="sm:col-span-2 rounded-lg border border-navy/10 bg-white/70 px-3 py-2 text-navy/70">
+                    <strong>Verification:</strong> compare the requested times with the attached evidence, gate register or manager confirmation.
+                    If the employee actually entered or left at a different time, edit the approved timings below before approving. Official attendance will use only the approved timings; requested times stay recorded.
+                  </p>
+                ) : null}
                 {reviewRequest.status !== 'PENDING' ? (
                   <>
-                    <p><strong>Status:</strong> {STATUS_LABEL[reviewRequest.status] ?? reviewRequest.status}</p>
-                    <p><strong>Decided by:</strong> {reviewRequest.approver?.fullName ?? reviewRequest.decidedBy ?? '—'} ({reviewRequest.decidedByRole ?? '—'}) · {formatIstDateTime(reviewRequest.decidedAt)} IST</p>
+                    <p><strong>Status:</strong> {requestStatusLabel(reviewRequest)}</p>
+                    <p><strong>Decided by:</strong> {reviewRequest.approver?.fullName ?? reviewRequest.decidedBy ?? '-'} ({reviewRequest.decidedByRole ?? '-'}) · {formatIstDateTime(reviewRequest.decidedAt)} IST</p>
                     {reviewRequest.decisionReason ? <p className="sm:col-span-2"><strong>{reviewRequest.status === 'REJECTED' ? 'Rejection reason' : 'Decision note'}:</strong> {reviewRequest.decisionReason}</p> : null}
                     {reviewRequest.payrollOverride ? <p className="sm:col-span-2 text-amber-800"><strong>Payroll override:</strong> {reviewRequest.payrollOverrideReason}</p> : null}
                   </>
@@ -846,6 +914,44 @@ export default function AttendancePage() {
                     {decision === 'REJECTED' ? 'Rejection reason (required)' : 'Approval note (optional)'}
                     <input aria-label="Decision reason" required={decision === 'REJECTED'} minLength={decision === 'REJECTED' ? 3 : undefined} maxLength={500} className="input mt-1" value={decisionReason} onChange={(e) => setDecisionReason(e.target.value)} />
                   </label>
+                  {decision === 'APPROVED' ? (
+                    <>
+                      <div className="sm:col-span-2 rounded-lg border border-navy/10 bg-white px-3 py-2 text-xs text-navy/70">
+                        <p className="font-semibold text-navy">Approved timings (IST) - partial approval supported</p>
+                        <p className="mt-0.5">
+                          Requested: {formatIstTime(reviewRequest.requestedCheckInUtc)}-{formatIstTime(reviewRequest.requestedCheckOutUtc)} IST.
+                          Verify with evidence/register, then change check-in or check-out to approve only the verified time
+                          (example: requested until 18:00 but actually left at 15:00, set approved check-out 15:00).
+                        </p>
+                        <button
+                          type="button"
+                          className="btn-secondary mt-2 !px-2 !py-1 text-xs"
+                          onClick={() => {
+                            setApprovedCheckInTime(istHmFromIso(reviewRequest.requestedCheckInUtc));
+                            setApprovedCheckOutTime(istHmFromIso(reviewRequest.requestedCheckOutUtc));
+                          }}
+                        >
+                          Use requested times
+                        </button>
+                      </div>
+                      <label className="text-xs font-semibold text-navy/70">
+                        Approved check-in (IST)
+                        <input aria-label="Approved check-in time" type="time" required className="input mt-1" value={approvedCheckInTime} onChange={(e) => setApprovedCheckInTime(e.target.value)} />
+                      </label>
+                      <label className="text-xs font-semibold text-navy/70">
+                        Approved check-out (IST)
+                        <input aria-label="Approved check-out time" type="time" required className="input mt-1" value={approvedCheckOutTime} onChange={(e) => setApprovedCheckOutTime(e.target.value)} />
+                      </label>
+                      {(approvedCheckInTime !== istHmFromIso(reviewRequest.requestedCheckInUtc)
+                        || approvedCheckOutTime !== istHmFromIso(reviewRequest.requestedCheckOutUtc)) ? (
+                        <p className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                          Partial approval selected: official attendance will be recorded for {approvedCheckInTime || '-'}-{approvedCheckOutTime || '-'} IST only,
+                          not the requested {formatIstTime(reviewRequest.requestedCheckInUtc)}-{formatIstTime(reviewRequest.requestedCheckOutUtc)} IST.
+                          The original request remains unchanged in the audit log.
+                        </p>
+                      ) : null}
+                    </>
+                  ) : null}
                   {decision === 'APPROVED' && isOwner ? (
                     <>
                       <label className="flex items-center gap-2 text-xs font-semibold text-navy/70 sm:col-span-2">
@@ -897,6 +1003,7 @@ export default function AttendancePage() {
                   <th className="px-3 py-2">Date</th>
                   <th className="px-3 py-2">Type</th>
                   <th className="px-3 py-2">Requested (IST)</th>
+                  <th className="px-3 py-2">Approved (IST)</th>
                   <th className="px-3 py-2">Status</th>
                   <th className="px-3 py-2">Approver</th>
                   <th className="px-3 py-2">Actions</th>
@@ -911,10 +1018,16 @@ export default function AttendancePage() {
                     </td>
                     <td className="px-3 py-2">{r.attendanceDate}</td>
                     <td className="px-3 py-2">{REQUEST_TYPE_LABEL[r.requestType] ?? r.requestType}</td>
-                    <td className="px-3 py-2">{formatIstTime(r.requestedCheckInUtc)}–{formatIstTime(r.requestedCheckOutUtc)}</td>
+                    <td className="px-3 py-2">{formatIstTime(r.requestedCheckInUtc)}-{formatIstTime(r.requestedCheckOutUtc)}</td>
+                    <td className="px-3 py-2">
+                      {r.status === 'APPROVED'
+                        ? `${formatIstTime(r.approvedCheckInUtc ?? r.requestedCheckInUtc)}-${formatIstTime(r.approvedCheckOutUtc ?? r.requestedCheckOutUtc)}`
+                        : '-'}
+                      {r.status === 'APPROVED' && r.isPartiallyApproved ? <p className="mt-0.5 text-amber-700">Adjusted</p> : null}
+                    </td>
                     <td className="px-3 py-2">
                       <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusClass(r.status)}`}>
-                        {STATUS_LABEL[r.status] ?? r.status}
+                        {requestStatusLabel(r)}
                       </span>
                     </td>
                     <td className="px-3 py-2">
@@ -934,10 +1047,16 @@ export default function AttendancePage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-navy">{r.employee?.fullName ?? r.employeeId} ({r.employee?.employeeCode})</span>
                   <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusClass(r.status)}`}>
-                    {STATUS_LABEL[r.status] ?? r.status}
+                    {requestStatusLabel(r)}
                   </span>
                 </div>
-                <p className="mt-1 text-navy/70">{r.attendanceDate} · {REQUEST_TYPE_LABEL[r.requestType] ?? r.requestType} · {formatIstTime(r.requestedCheckInUtc)}–{formatIstTime(r.requestedCheckOutUtc)} IST</p>
+                <p className="mt-1 text-navy/70">{r.attendanceDate} · {REQUEST_TYPE_LABEL[r.requestType] ?? r.requestType} · {formatIstTime(r.requestedCheckInUtc)}-{formatIstTime(r.requestedCheckOutUtc)} IST</p>
+                {r.status === 'APPROVED' ? (
+                  <p className="mt-1 text-emerald-700">
+                    Approved: {formatIstTime(r.approvedCheckInUtc ?? r.requestedCheckInUtc)}-{formatIstTime(r.approvedCheckOutUtc ?? r.requestedCheckOutUtc)} IST
+                    {r.isPartiallyApproved ? ' (partial)' : ''}
+                  </p>
+                ) : null}
                 {r.status === 'REJECTED' && r.decisionReason ? <p className="mt-1 text-red-700">Rejection: {r.decisionReason}</p> : null}
                 <div className="mt-2">{renderRequestActions(r)}</div>
               </div>

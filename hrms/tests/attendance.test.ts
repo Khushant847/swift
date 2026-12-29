@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assertDateKey, diffMinutes, istDateAsUtcDate, istDateEndUtcExclusive,
-  istDateKey, istDateStartUtc, istWeekday, parseHm, shiftWindowUtc,
+  istDateKey, istDateStartUtc, istTimeHm, istWeekday, parseHm, shiftWindowUtc,
 } from '../src/shared/time.js';
 import {
   APPROACHING_DEADLINE_HOURS,
@@ -33,6 +33,8 @@ test('IST time helpers are deterministic with fixed UTC+05:30 offset', () => {
   assert.equal(diffMinutes(istDateEndUtcExclusive(DAY), istDateStartUtc(DAY)), 1440);
   assert.equal(istDateKey(new Date('2026-12-20T18:30:00.000Z')), DAY);
   assert.equal(istDateKey(new Date('2026-12-20T18:29:59.999Z')), '2026-12-20');
+  assert.equal(istTimeHm(new Date(istDateStartUtc(DAY).getTime() + 9 * 3600_000)), '09:00');
+  assert.equal(istTimeHm(new Date(istDateStartUtc(DAY).getTime() + 15 * 3600_000)), '15:00');
   assert.equal(istWeekday(DAY), 1); // Monday
   assert.equal(istDateAsUtcDate(DAY).toISOString(), '2026-12-21T00:00:00.000Z');
   assert.throws(() => assertDateKey('2026-02-30'), RangeError);
@@ -166,6 +168,24 @@ test('decision schema enforces rejection reason and owner payroll-override rules
     true,
   );
   assert.equal(attendanceDecisionSchema.safeParse({ decision: 'APPROVED', approvedBy: 'x' }).success, false);
+  assert.equal(
+    attendanceDecisionSchema.safeParse({
+      decision: 'APPROVED', approvedCheckInTime: '09:00', approvedCheckOutTime: '15:00',
+    }).success,
+    true,
+  );
+  assert.equal(
+    attendanceDecisionSchema.safeParse({
+      decision: 'APPROVED', approvedCheckInTime: '15:00', approvedCheckOutTime: '15:00',
+    }).success,
+    false,
+  );
+  assert.equal(
+    attendanceDecisionSchema.safeParse({
+      decision: 'REJECTED', reason: 'Times mismatch', approvedCheckOutTime: '15:00',
+    }).success,
+    false,
+  );
 });
 
 test('list query schema validates filters and pagination bounds', () => {

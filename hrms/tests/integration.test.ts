@@ -1219,6 +1219,101 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       assert(empAList.json.data.items.some((r: any) => r.id === requestA3Id && r.status === 'PENDING'));
     });
 
+    await t.test('Phase 14: HR partial approval adjusts official times while preserving the original request', async () => {
+      assert(attEmpAClient && attHrClient);
+      const requestPartialId = requestA3Id;
+      const pendingDetail = await attHrClient.request('GET', `/api/v1/attendance/requests/${requestPartialId}`);
+      assert.equal(pendingDetail.status, 200, JSON.stringify(pendingDetail.json));
+      assert.equal(pendingDetail.json.data.status, 'PENDING');
+      assert.equal(pendingDetail.json.data.requestType, 'MISSED_CHECK_OUT');
+      assert.equal(pendingDetail.json.data.computedStatus, 'EARLY_DEPARTURE');
+      assert.equal(pendingDetail.json.data.computedWorkedMinutes, 420);
+      assert.equal(pendingDetail.json.data.isPartiallyApproved, false);
+      assert.equal(pendingDetail.json.data.approvedCheckInUtc, null);
+
+      // Approved timings are valid only for approvals and must differ.
+      const rejectedWithTimes = await attHrClient.request('POST',
+        `/api/v1/attendance/requests/${requestPartialId}/decision`,
+        { decision: 'REJECTED', reason: 'Times mismatch', approvedCheckOutTime: '15:00' },
+        { 'Idempotency-Key': `att-partial-rej-times-${unique}` });
+      assert.equal(rejectedWithTimes.status, 400, JSON.stringify(rejectedWithTimes.json));
+      const equalTimes = await attHrClient.request('POST',
+        `/api/v1/attendance/requests/${requestPartialId}/decision`,
+        { decision: 'APPROVED', approvedCheckInTime: '15:00', approvedCheckOutTime: '15:00' },
+        { 'Idempotency-Key': `att-partial-equal-${unique}` });
+      assert.equal(equalTimes.status, 400, JSON.stringify(equalTimes.json));
+
+      // HR reviews evidence/register and approves only up to 15:00 instead of requested 17:00.
+      const partial = await attHrClient.request('POST',
+        `/api/v1/attendance/requests/${requestPartialId}/decision`,
+        {
+          decision: 'APPROVED', reason: 'Verified from gate register: left at 15:00',
+          approvedCheckInTime: '09:00', approvedCheckOutTime: '15:00',
+        },
+        { 'Idempotency-Key': `att-partial-approve-${unique}` });
+      assert.equal(partial.status, 200, JSON.stringify(partial.json));
+      const decided = partial.json.data.request;
+      const dayStartMs = istDateStartUtc(attendanceToday).getTime();
+      assert.equal(decided.status, 'APPROVED');
+      assert.equal(decided.isPartiallyApproved, true);
+      assert.equal(decided.requestedCheckInUtc, new Date(dayStartMs + 9 * 3600_000).toISOString());
+      assert.equal(decided.requestedCheckOutUtc, new Date(dayStartMs + 17 * 3600_000).toISOString());
+      assert.equal(decided.approvedCheckInUtc, new Date(dayStartMs + 9 * 3600_000).toISOString());
+      assert.equal(decided.approvedCheckOutUtc, new Date(dayStartMs + 15 * 3600_000).toISOString());
+      assert.equal(decided.approvedStatus, 'EARLY_DEPARTURE');
+      assert.equal(decided.approvedWorkedMinutes, 300);
+      assert.equal(decided.approvedOvertimeMinutes, 0);
+      assert.equal(decided.decisionReason, 'Verified from gate register: left at 15:00');
+
+      // Official AttendanceDay uses approved timings only; requested row stays immutable.
+      assert.equal(partial.json.data.attendanceDay.status, 'EARLY_DEPARTURE');
+      assert.equal(partial.json.data.attendanceDay.workedMinutes, 300);
+      assert.equal(partial.json.data.attendanceDay.firstInUtc, new Date(dayStartMs + 9 * 3600_000).toISOString());
+      assert.equal(partial.json.data.attendanceDay.lastOutUtc, new Date(dayStartMs + 15 * 3600_000).toISOString());
+      const dayRow = await prisma.attendanceDay.findUniqueOrThrow({
+        where: { employeeId_workDate: { employeeId, workDate: istDateAsUtcDate(attendanceToday) } },
+      });
+      assert.equal(dayRow.status, 'EARLY_DEPARTURE');
+      assert.equal(dayRow.workedMinutes, 300);
+      assert.equal(dayRow.lastOutUtc?.toISOString(), new Date(dayStartMs + 15 * 3600_000).toISOString());
+      const storedRequest = await prisma.attendanceRequest.findUniqueOrThrow({ where: { id: requestPartialId } });
+      assert.equal(storedRequest.requestedCheckOutUtc.toISOString(), new Date(dayStartMs + 17 * 3600_000).toISOString());
+      assert.equal(storedRequest.isPartiallyApproved, true);
+
+      // Append-only audit captures both the original request and the adjusted approval.
+      const auditRows = await prisma.attendanceAuditLog.findMany({
+        where: { requestId: requestPartialId }, orderBy: { id: 'asc' },
+      });
+      assert.deepEqual(auditRows.map((row) => row.action), ['SUBMITTED', 'APPROVED_PARTIAL']);
+      assert.equal((auditRows[0]!.requestedTimesJson as any).checkOutUtc,
+        new Date(dayStartMs + 17 * 3600_000).toISOString());
+      assert.equal((auditRows[1]!.requestedTimesJson as any).checkOutUtc,
+        new Date(dayStartMs + 17 * 3600_000).toISOString());
+      assert.equal((auditRows[1]!.updatedValuesJson as any).status, 'EARLY_DEPARTURE');
+      assert.equal((auditRows[1]!.updatedValuesJson as any).workedMinutes, 300);
+      assert.equal((auditRows[1]!.updatedValuesJson as any).lastOutUtc,
+        new Date(dayStartMs + 15 * 3600_000).toISOString());
+      const auditLogRow = await prisma.auditLog.findFirst({
+        where: { action: 'attendance_request_approved', entityId: requestPartialId },
+        orderBy: { id: 'desc' },
+      });
+      assert(auditLogRow);
+      assert.equal((auditLogRow!.afterJson as any).isPartiallyApproved, true);
+      assert.equal((auditLogRow!.afterJson as any).approvedStatus, 'EARLY_DEPARTURE');
+      assert(await notificationJob(`attendance-decision:${requestPartialId}`));
+
+      // Employee sees both requested and approved timings; official today card reflects approved time.
+      const dash = await attEmpAClient.request('GET', '/api/v1/attendance/me/dashboard');
+      assert.equal(dash.status, 200, JSON.stringify(dash.json));
+      const recent = dash.json.data.recentRequests.find((r: any) => r.id === requestPartialId);
+      assert(recent);
+      assert.equal(recent.isPartiallyApproved, true);
+      assert.equal(recent.requestedCheckOutUtc, new Date(dayStartMs + 17 * 3600_000).toISOString());
+      assert.equal(recent.approvedCheckOutUtc, new Date(dayStartMs + 15 * 3600_000).toISOString());
+      assert.equal(dash.json.data.today?.status, 'EARLY_DEPARTURE');
+      assert.equal(dash.json.data.today?.lastOutUtc, new Date(dayStartMs + 15 * 3600_000).toISOString());
+    });
+
     let leaveTypeId = '';
 
     await t.test('Phase 6: task lifecycle, recurring dedupe, reminders and manager scope', async () => {

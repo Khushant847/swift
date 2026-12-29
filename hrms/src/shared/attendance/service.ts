@@ -18,6 +18,7 @@ import {
   istDateEndUtcExclusive,
   istDateKey,
   istDateStartUtc,
+  istTimeHm,
   istWeekday,
   parseHm,
 } from '../time.js';
@@ -62,11 +63,22 @@ export const submitAttendanceRequestSchema = z.object({
 export const attendanceDecisionSchema = z.object({
   decision: z.enum(['APPROVED', 'REJECTED']),
   reason: z.string().trim().max(500).optional(),
+  approvedCheckInTime: timeHmSchema.optional(),
+  approvedCheckOutTime: timeHmSchema.optional(),
   payrollOverride: z.boolean().optional(),
   payrollOverrideReason: z.string().trim().max(500).optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.decision === 'REJECTED' && (!value.reason || value.reason.length < 3)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['reason'], message: 'Rejection reason is required' });
+  }
+  if (value.decision !== 'APPROVED' && (value.approvedCheckInTime || value.approvedCheckOutTime)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['approvedCheckInTime'], message: 'Approved times apply only to approvals' });
+  }
+  if (
+    value.approvedCheckInTime && value.approvedCheckOutTime
+    && value.approvedCheckInTime === value.approvedCheckOutTime
+  ) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['approvedCheckOutTime'], message: 'Approved check-out time must differ from approved check-in time' });
   }
   if (value.decision !== 'APPROVED' && value.payrollOverride) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['payrollOverride'], message: 'Payroll override applies only to approvals' });
@@ -117,6 +129,12 @@ type RequestLike = {
   computedStatus: AttendanceStatus;
   computedWorkedMinutes: number;
   computedOvertimeMinutes: number;
+  approvedCheckInUtc: Date | null;
+  approvedCheckOutUtc: Date | null;
+  approvedStatus: AttendanceStatus | null;
+  approvedWorkedMinutes: number | null;
+  approvedOvertimeMinutes: number | null;
+  isPartiallyApproved: boolean;
   windowDeadlineUtc: Date;
   submittedBy: string;
   submittedAt: Date;
@@ -157,6 +175,12 @@ const requestSelect = {
   computedStatus: true,
   computedWorkedMinutes: true,
   computedOvertimeMinutes: true,
+  approvedCheckInUtc: true,
+  approvedCheckOutUtc: true,
+  approvedStatus: true,
+  approvedWorkedMinutes: true,
+  approvedOvertimeMinutes: true,
+  isPartiallyApproved: true,
   windowDeadlineUtc: true,
   submittedBy: true,
   submittedAt: true,
@@ -213,6 +237,12 @@ function sanitizeRequest(row: RequestLike) {
     computedStatus: row.computedStatus,
     computedWorkedMinutes: row.computedWorkedMinutes,
     computedOvertimeMinutes: row.computedOvertimeMinutes,
+    approvedCheckInUtc: (row.approvedCheckInUtc ?? (row.status === 'APPROVED' ? row.requestedCheckInUtc : null))?.toISOString() ?? null,
+    approvedCheckOutUtc: (row.approvedCheckOutUtc ?? (row.status === 'APPROVED' ? row.requestedCheckOutUtc : null))?.toISOString() ?? null,
+    approvedStatus: row.approvedStatus ?? (row.status === 'APPROVED' ? row.computedStatus : null),
+    approvedWorkedMinutes: row.approvedWorkedMinutes ?? (row.status === 'APPROVED' ? row.computedWorkedMinutes : null),
+    approvedOvertimeMinutes: row.approvedOvertimeMinutes ?? (row.status === 'APPROVED' ? row.computedOvertimeMinutes : null),
+    isPartiallyApproved: row.isPartiallyApproved,
     windowDeadlineUtc: row.windowDeadlineUtc.toISOString(),
     submittedBy: row.submittedBy,
     submittedAt: row.submittedAt.toISOString(),
@@ -559,7 +589,7 @@ export async function decideAttendanceRequest(
   const prisma = getPrisma();
   const request = await prisma.attendanceRequest.findUnique({
     where: { id: requestId },
-    include: { employee: { select: { id: true, userId: true } } },
+    include: { employee: { select: { id: true, userId: true, shiftId: true } } },
   });
   if (!request) throw AppError.notFound('Attendance request not found');
 
@@ -602,6 +632,64 @@ export async function decideAttendanceRequest(
     }
   }
 
+  const attendanceDateKey = dateKeyOf(request.attendanceDate);
+  let approvedCheckInUtc = request.requestedCheckInUtc;
+  let approvedCheckOutUtc = request.requestedCheckOutUtc;
+  let approvedStatus: AttendanceStatus = request.computedStatus;
+  let approvedWorkedMinutes = request.computedWorkedMinutes;
+  let approvedOvertimeMinutes = request.computedOvertimeMinutes;
+  let isPartiallyApproved = false;
+
+  if (
+    decision === 'APPROVED'
+    && (input.approvedCheckInTime !== undefined || input.approvedCheckOutTime !== undefined)
+  ) {
+    const submittedInTime = istTimeHm(request.requestedCheckInUtc);
+    const submittedOutTime = istTimeHm(request.requestedCheckOutUtc);
+    const nextInTime = input.approvedCheckInTime ?? submittedInTime;
+    const nextOutTime = input.approvedCheckOutTime ?? submittedOutTime;
+    let resolved: { checkInUtc: Date; checkOutUtc: Date };
+    try {
+      resolved = resolveRequestedTimesUtc(attendanceDateKey, nextInTime, nextOutTime);
+    } catch (err) {
+      throw AppError.badRequest(err instanceof Error ? err.message : 'Invalid approved times');
+    }
+    const timesChanged = resolved.checkInUtc.getTime() !== request.requestedCheckInUtc.getTime()
+      || resolved.checkOutUtc.getTime() !== request.requestedCheckOutUtc.getTime();
+    if (timesChanged) {
+      const shifts = await prisma.shift.findMany({
+        where: { isActive: true },
+        orderBy: [{ effectiveFrom: 'desc' }, { name: 'asc' }],
+      });
+      const shift = pickShiftForDate(shifts, request.employee.shiftId, attendanceDateKey);
+      if (!shift) {
+        throw new AppError(409, 'SHIFT_NOT_CONFIGURED', 'No active shift is configured for this attendance date');
+      }
+      const holiday = await prisma.holiday.findUnique({
+        where: { date: request.attendanceDate },
+        select: { id: true },
+      });
+      let computed: { status: AttendanceStatus; workedMinutes: number; overtimeMinutes: number };
+      try {
+        computed = computeAttendanceFromTimes({
+          dateKey: attendanceDateKey,
+          checkInUtc: resolved.checkInUtc,
+          checkOutUtc: resolved.checkOutUtc,
+          shift,
+          isHoliday: Boolean(holiday),
+        });
+      } catch (err) {
+        throw AppError.badRequest(err instanceof Error ? err.message : 'Invalid approved times');
+      }
+      approvedCheckInUtc = resolved.checkInUtc;
+      approvedCheckOutUtc = resolved.checkOutUtc;
+      approvedStatus = computed.status;
+      approvedWorkedMinutes = computed.workedMinutes;
+      approvedOvertimeMinutes = computed.overtimeMinutes;
+      isPartiallyApproved = true;
+    }
+  }
+
   let decided: { request: RequestLike; day: DayAuditRow | null };
   try {
     decided = await prisma.$transaction(async (tx) => {
@@ -619,6 +707,12 @@ export async function decideAttendanceRequest(
           decisionReason: approvalNote ?? rejectionReason,
           payrollOverride,
           payrollOverrideReason: payrollOverride ? input.payrollOverrideReason!.trim() : null,
+          approvedCheckInUtc: decision === 'APPROVED' ? approvedCheckInUtc : null,
+          approvedCheckOutUtc: decision === 'APPROVED' ? approvedCheckOutUtc : null,
+          approvedStatus: decision === 'APPROVED' ? approvedStatus : null,
+          approvedWorkedMinutes: decision === 'APPROVED' ? approvedWorkedMinutes : null,
+          approvedOvertimeMinutes: decision === 'APPROVED' ? approvedOvertimeMinutes : null,
+          isPartiallyApproved: decision === 'APPROVED' && isPartiallyApproved,
         },
       });
       if (updated.count !== 1) throw AppError.conflict('Attendance request has already been decided');
@@ -626,11 +720,11 @@ export async function decideAttendanceRequest(
       let updatedDay: DayAuditRow | null = null;
       if (decision === 'APPROVED') {
         const dayData = {
-          firstInUtc: request.requestedCheckInUtc,
-          lastOutUtc: request.requestedCheckOutUtc,
-          workedMinutes: request.computedWorkedMinutes,
-          overtimeMinutes: request.computedOvertimeMinutes,
-          status: request.computedStatus,
+          firstInUtc: approvedCheckInUtc,
+          lastOutUtc: approvedCheckOutUtc,
+          workedMinutes: approvedWorkedMinutes,
+          overtimeMinutes: approvedOvertimeMinutes,
+          status: approvedStatus,
           source: 'attendance_request',
           finalizedAt: now,
         };
@@ -657,7 +751,9 @@ export async function decideAttendanceRequest(
           employeeId: request.employeeId,
           action: decision === 'REJECTED'
             ? 'REJECTED'
-            : payrollOverride ? 'APPROVED_PAYROLL_OVERRIDE' : 'APPROVED',
+            : isPartiallyApproved
+              ? (payrollOverride ? 'APPROVED_PARTIAL_PAYROLL_OVERRIDE' : 'APPROVED_PARTIAL')
+              : payrollOverride ? 'APPROVED_PAYROLL_OVERRIDE' : 'APPROVED',
           submittedBy: request.submittedBy,
           actorUserId: actor.userId,
           actorRole: decisionRole,
@@ -700,10 +796,15 @@ export async function decideAttendanceRequest(
     after: {
       status: decision,
       employeeId: request.employeeId,
-      attendanceDate: dateKeyOf(request.attendanceDate),
+      attendanceDate: attendanceDateKey,
       payrollProtected,
       payrollOverride,
       payrollOverrideReason: payrollOverride ? input.payrollOverrideReason!.trim() : null,
+      isPartiallyApproved: decision === 'APPROVED' && isPartiallyApproved,
+      approvedCheckInUtc: decision === 'APPROVED' ? approvedCheckInUtc.toISOString() : null,
+      approvedCheckOutUtc: decision === 'APPROVED' ? approvedCheckOutUtc.toISOString() : null,
+      approvedStatus: decision === 'APPROVED' ? approvedStatus : null,
+      approvedWorkedMinutes: decision === 'APPROVED' ? approvedWorkedMinutes : null,
       rejectionReason: rejectionReason ? '[RECORDED]' : null,
     },
     ipAddress: meta.ipAddress,
@@ -713,10 +814,14 @@ export async function decideAttendanceRequest(
   await queueAttendanceNotificationSafe({
     eventId: `attendance-decision:${requestId}`,
     userId: request.employee.userId ?? request.submittedBy,
-    title: decision === 'APPROVED' ? 'Attendance request approved' : 'Attendance request rejected',
+    title: decision === 'APPROVED'
+      ? (isPartiallyApproved ? 'Attendance request partially approved' : 'Attendance request approved')
+      : 'Attendance request rejected',
     body: decision === 'APPROVED'
-      ? `Your attendance request for ${dateKeyOf(request.attendanceDate)} was approved.`
-      : `Your attendance request for ${dateKeyOf(request.attendanceDate)} was rejected. Open Swift Workforce to view the reason.`,
+      ? (isPartiallyApproved
+        ? `Your attendance request for ${attendanceDateKey} was approved for ${istTimeHm(approvedCheckInUtc)}-${istTimeHm(approvedCheckOutUtc)} IST only.`
+        : `Your attendance request for ${attendanceDateKey} was approved.`)
+      : `Your attendance request for ${attendanceDateKey} was rejected. Open Swift Workforce to view the reason.`,
   });
 
   return {

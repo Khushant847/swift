@@ -12,6 +12,7 @@ import { env } from '../src/shared/config.js';
 import { getPrisma } from '../src/shared/prisma.js';
 import { getRedis } from '../src/shared/redis.js';
 import { hashPassword, sha256Hex } from '../src/shared/crypto.js';
+import { passwordPolicyError } from '../src/shared/passwordPolicy.js';
 import { istDateAsUtcDate, istDateKey, istDateStartUtc } from '../src/shared/time.js';
 import { scanAttendanceDeadlines } from '../src/shared/attendance/service.js';
 import { getQueue } from '../src/shared/queues.js';
@@ -471,6 +472,140 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       // Clear login counters so later phase logins do not trip the shared-IP limiter.
       const loginKeys = await redis.keys('login:*');
       if (loginKeys.length) await redis.del(...loginKeys);
+    });
+
+    await t.test('Owner-only employee login provisioning, password reset and audit safety', async () => {
+      const loginEmail = `login-emp-${unique}@swift.test`;
+      const createdEmp = await owner.request('POST', '/api/v1/employees', {
+        employeeCode: `SWL-${unique}`, fullName: 'Login Provisioning Employee',
+        email: loginEmail, departmentId: deptId, joiningDate: '2026-01-01',
+      }, { 'Idempotency-Key': `login-emp-${unique}` });
+      assert.equal(createdEmp.status, 201, JSON.stringify(createdEmp.json));
+      const loginEmpId = createdEmp.json.data.id as string;
+      createdEmployeeIds.push(loginEmpId);
+      assert.equal(createdEmp.json.data.login, null);
+
+      // Only Owner (roles:manage + MFA) can provision or reset logins.
+      assert.equal((await attHrClient!.request('POST', `/api/v1/employees/${loginEmpId}/login`, {},
+        { 'Idempotency-Key': `login-hr-denied-${unique}` })).status, 403);
+      assert.equal((await managerClient!.request('POST', `/api/v1/employees/${loginEmpId}/login`, {},
+        { 'Idempotency-Key': `login-mgr-denied-${unique}` })).status, 403);
+      assert.equal((await attEmpAClient!.request('POST', `/api/v1/employees/${loginEmpId}/login`, {},
+        { 'Idempotency-Key': `login-emp-denied-${unique}` })).status, 403);
+      // Missing Idempotency-Key is rejected.
+      assert.equal((await owner.request('POST', `/api/v1/employees/${loginEmpId}/login`, {})).status, 400);
+
+      const createKey = `login-create-${unique}`;
+      const createdLogin = await owner.request('POST', `/api/v1/employees/${loginEmpId}/login`, {},
+        { 'Idempotency-Key': createKey });
+      assert.equal(createdLogin.status, 201, JSON.stringify(createdLogin.json));
+      const loginData = createdLogin.json.data;
+      assert.equal(loginData.email, loginEmail);
+      assert.equal(loginData.role, 'EMPLOYEE');
+      assert.equal(loginData.loginPath, '/workforce/login');
+      assert.equal(loginData.changePasswordPath, '/workforce/security/mfa');
+      assert.equal(passwordPolicyError(loginData.temporaryPassword), null);
+      const tempPassword = loginData.temporaryPassword as string;
+      const loginUserId = loginData.userId as string;
+      createdUserIds.push(loginUserId);
+
+      const linked = await prisma.employee.findUniqueOrThrow({
+        where: { id: loginEmpId },
+        select: {
+          userId: true,
+          user: {
+            select: {
+              id: true, email: true, passwordHash: true, isActive: true, mfaEnabled: true,
+              grants: true, passwordHistory: true,
+            },
+          },
+        },
+      });
+      assert.equal(linked.userId, loginUserId);
+      assert.equal(linked.user?.email, loginEmail);
+      assert.equal(linked.user?.isActive, true);
+      assert.equal(linked.user?.mfaEnabled, false);
+      assert(linked.user?.passwordHash?.startsWith('$argon2id$'));
+      assert.notEqual(linked.user?.passwordHash, tempPassword);
+      assert.equal(linked.user?.grants.some((g) => g.role === 'EMPLOYEE' && !g.revokedAt && g.grantedBy === createdUserIds[0]), true);
+      assert.equal(linked.user?.passwordHistory.length, 1);
+
+      // Duplicate create and reused idempotency key are rejected.
+      assert.equal((await owner.request('POST', `/api/v1/employees/${loginEmpId}/login`, {},
+        { 'Idempotency-Key': `login-create-dup-${unique}` })).status, 409);
+      assert.equal((await owner.request('POST', `/api/v1/employees/${loginEmpId}/login`, {},
+        { 'Idempotency-Key': createKey })).status, 409);
+
+      // Provisioned employee can sign in with the temporary password and is linked for self-service.
+      for (const prefix of ['login:*', 'mfa:*']) {
+        const keys = await redis.keys(prefix);
+        if (keys.length) await redis.del(...keys);
+      }
+      const loginClient = makeClient(base);
+      const firstLogin = await loginClient.request('POST', '/api/v1/auth/login', {
+        email: loginEmail, password: tempPassword,
+      });
+      assert.equal(firstLogin.status, 200, JSON.stringify(firstLogin.json));
+      const me = await loginClient.request('GET', '/api/v1/auth/me');
+      assert.equal(me.status, 200);
+      assert.equal(me.json.data.user.employee.id, loginEmpId);
+      assert(me.json.data.grants.some((g: any) => g.role === 'EMPLOYEE'));
+      // Employee cannot create logins for others.
+      assert.equal((await loginClient.request('POST', `/api/v1/employees/${outsideEmployeeId}/login`, {},
+        { 'Idempotency-Key': `login-by-emp-${unique}` })).status, 403);
+
+      // Owner reset returns a new temporary password, revokes sessions and records audit without secrets.
+      const reset = await owner.request('POST', `/api/v1/employees/${loginEmpId}/login/reset-password`, {},
+        { 'Idempotency-Key': `login-reset-${unique}` });
+      assert.equal(reset.status, 200, JSON.stringify(reset.json));
+      const resetPassword = reset.json.data.temporaryPassword as string;
+      assert.notEqual(resetPassword, tempPassword);
+      assert.equal(passwordPolicyError(resetPassword), null);
+      assert.equal((await loginClient.request('GET', '/api/v1/auth/me')).status, 401);
+
+      const oldKeys = await redis.keys('login:*');
+      if (oldKeys.length) await redis.del(...oldKeys);
+      assert.equal((await makeClient(base).request('POST', '/api/v1/auth/login', {
+        email: loginEmail, password: tempPassword,
+      })).status, 401);
+      const resetClient = makeClient(base);
+      assert.equal((await resetClient.request('POST', '/api/v1/auth/login', {
+        email: loginEmail, password: resetPassword,
+      })).status, 200);
+      assert.equal((await prisma.passwordHistory.count({ where: { userId: loginUserId } })), 2);
+
+      const createdAudit = await prisma.auditLog.findFirst({
+        where: { action: 'employee_login_created', entityId: loginEmpId },
+        orderBy: { id: 'desc' },
+      });
+      const resetAudit = await prisma.auditLog.findFirst({
+        where: { action: 'employee_login_password_reset', entityId: loginEmpId },
+        orderBy: { id: 'desc' },
+      });
+      assert(createdAudit && resetAudit);
+      const auditText = (row: unknown) => JSON.stringify(row, (_key, value) => (
+        typeof value === 'bigint' ? value.toString() : value
+      ));
+      const createdAuditText = auditText(createdAudit);
+      const resetAuditText = auditText(resetAudit);
+      assert.equal(createdAuditText.includes(tempPassword), false);
+      assert.equal(resetAuditText.includes(resetPassword), false);
+      assert.equal(createdAuditText.toLowerCase().includes('passwordhash'), false);
+      assert.equal(resetAuditText.toLowerCase().includes('passwordhash'), false);
+
+      // Profile exposes login link status without password material.
+      const profile = await owner.request('GET', `/api/v1/employees/${loginEmpId}`);
+      assert.equal(profile.status, 200);
+      assert.equal(profile.json.data.login.userId, loginUserId);
+      assert.equal(profile.json.data.login.email, loginEmail);
+      assert.equal(profile.json.data.login.isActive, true);
+      assert.equal(JSON.stringify(profile.json.data).includes('passwordHash'), false);
+
+      // Offboarded employees are blocked from password resets and excluded from payroll tests.
+      await prisma.employee.update({ where: { id: loginEmpId }, data: { status: 'OFFBOARDED' } });
+      const blockedReset = await owner.request('POST', `/api/v1/employees/${loginEmpId}/login/reset-password`, {},
+        { 'Idempotency-Key': `login-reset-offboarded-${unique}` });
+      assert.equal(blockedReset.status, 409);
     });
 
     await t.test('Phase 13: employee self-service submission, strict 48h window, duplicate guard and notifications', async () => {

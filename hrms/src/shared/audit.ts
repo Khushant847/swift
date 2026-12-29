@@ -3,7 +3,7 @@ import { sha256Hex } from './crypto.js';
 import { logger } from './logger.js';
 
 const SENSITIVE_KEYS = new Set([
-  'password', 'passwordhash', 'currentpassword', 'newpassword', 'secret',
+  'password', 'passwordhash', 'currentpassword', 'newpassword', 'temporarypassword', 'secret',
   'mfasecret', 'mfasecretenc', 'token', 'csrftoken', 'authorization', 'cookie',
   'fieldencryptionkey', 'aadhaar', 'aadhaarenc', 'aadhaarhash', 'aadhaarlast4',
   'pan', 'panenc', 'panhash', 'panlast4', 'fathername', 'fathernameenc',

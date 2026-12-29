@@ -10,7 +10,7 @@ import { logger } from '../../shared/logger.js';
 import { requireAuth, requireMfaForPrivileged, requirePermission } from '../middleware/auth.js';
 import { validateBody, validateQuery } from '../middleware/validate.js';
 import { requireIdempotency, checkIdempotency, recordIdempotency } from '../middleware/idempotency.js';
-import { decryptField, encryptField, hmacField } from '../../shared/crypto.js';
+import { decryptField, encryptField, generateTemporaryPassword, hashPassword, hmacField } from '../../shared/crypto.js';
 import {
   BLOOD_GROUPS,
   SENSITIVE_EMPLOYEE_FIELDS,
@@ -126,6 +126,7 @@ function profileView(employee: {
   panEnc: string | null;
   panLast4: string | null;
   addressEnc: string | null;
+  user: { id: string; email: string; isActive: boolean; mfaEnabled: boolean; lastLoginAt: Date | null } | null;
 }) {
   return {
     id: employee.id,
@@ -152,6 +153,15 @@ function profileView(employee: {
       pan: Boolean(employee.panEnc),
       address: Boolean(employee.addressEnc),
     },
+    login: employee.user
+      ? {
+        userId: employee.user.id,
+        email: employee.user.email,
+        isActive: employee.user.isActive,
+        mfaEnabled: employee.user.mfaEnabled,
+        lastLoginAt: employee.user.lastLoginAt,
+      }
+      : null,
   };
 }
 
@@ -162,6 +172,7 @@ const profileSelect = {
   qualification: true, bloodGroup: true,
   fatherNameEnc: true, aadhaarEnc: true, aadhaarLast4: true,
   panEnc: true, panLast4: true, addressEnc: true,
+  user: { select: { id: true, email: true, isActive: true, mfaEnabled: true, lastLoginAt: true } },
 } as const;
 
 const EMPLOYEE_UNIQUE_CONFLICTS: Record<string, string> = {
@@ -534,6 +545,133 @@ employeesRouter.post(
       ipAddress: req.ip, requestId: req.id,
     });
     recordIdempotency(result, req.path, req.header('idempotency-key')!);
+    return res.json({ success: true, data: result });
+  }),
+);
+
+const employeeLoginBodySchema = z.object({}).strict();
+
+function employeeLoginResult(employeeId: string, userId: string, email: string, temporaryPassword: string) {
+  return {
+    employeeId,
+    userId,
+    email,
+    role: 'EMPLOYEE' as const,
+    temporaryPassword,
+    loginPath: '/workforce/login',
+    changePasswordPath: '/workforce/security/mfa',
+  };
+}
+
+/** Owner-only: creates an EMPLOYEE HRMS login linked to an employee and returns a one-time temporary password. */
+employeesRouter.post(
+  '/:id/login',
+  requireMfaForPrivileged,
+  requirePermission('roles:manage'),
+  requireIdempotency,
+  checkIdempotency,
+  validateBody(employeeLoginBodySchema),
+  asyncHandler(async (req, res) => {
+    const prisma = getPrisma();
+    const employee = await prisma.employee.findFirst({
+      where: { id: req.params.id, deletedAt: null },
+      select: { id: true, email: true, fullName: true, status: true, userId: true },
+    });
+    if (!employee) throw AppError.notFound();
+    if (employee.status === 'OFFBOARDED') throw AppError.conflict('Cannot create a login for an offboarded employee');
+    if (employee.userId) throw AppError.conflict('This employee already has an HRMS login. Use reset password instead.');
+
+    const email = employee.email.trim().toLowerCase();
+    const existingUser = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+    if (existingUser) {
+      throw AppError.conflict('An HRMS user already exists with this email. Use a different work email first.');
+    }
+
+    const temporaryPassword = generateTemporaryPassword();
+    const passwordHash = await hashPassword(temporaryPassword);
+    let userId: string;
+    try {
+      userId = await prisma.$transaction(async (tx) => {
+        const user = await tx.user.create({
+          data: { email, fullName: employee.fullName, passwordHash, isActive: true },
+          select: { id: true },
+        });
+        await tx.roleGrant.create({
+          data: { userId: user.id, role: 'EMPLOYEE', grantedBy: req.actor!.userId },
+        });
+        await tx.passwordHistory.create({ data: { userId: user.id, passwordHash } });
+        await tx.employee.update({ where: { id: employee.id }, data: { userId: user.id } });
+        return user.id;
+      });
+    } catch (err: unknown) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        throw AppError.conflict('An HRMS login already exists for this employee or email');
+      }
+      throw err;
+    }
+
+    const result = employeeLoginResult(employee.id, userId, email, temporaryPassword);
+    await recordAudit(prisma, {
+      actorUserId: req.actor!.userId, actorRole: 'SUPER_ADMIN', action: 'employee_login_created',
+      entityType: 'employee', entityId: employee.id,
+      after: { userId, email, role: 'EMPLOYEE' },
+      ipAddress: req.ip, requestId: req.id,
+    });
+    recordIdempotency(result, req.path, req.header('idempotency-key')!);
+    res.set('Cache-Control', 'no-store');
+    return res.status(201).json({ success: true, data: result });
+  }),
+);
+
+/** Owner-only: resets an employee's HRMS password, revokes active sessions and returns a one-time temporary password. */
+employeesRouter.post(
+  '/:id/login/reset-password',
+  requireMfaForPrivileged,
+  requirePermission('roles:manage'),
+  requireIdempotency,
+  checkIdempotency,
+  validateBody(employeeLoginBodySchema),
+  asyncHandler(async (req, res) => {
+    const prisma = getPrisma();
+    const employee = await prisma.employee.findFirst({
+      where: { id: req.params.id, deletedAt: null },
+      select: {
+        id: true, status: true, userId: true,
+        user: { select: { id: true, email: true, isActive: true } },
+      },
+    });
+    if (!employee) throw AppError.notFound();
+    if (!employee.userId || !employee.user) {
+      throw AppError.badRequest('This employee does not have an HRMS login yet');
+    }
+    if (employee.status === 'OFFBOARDED' || !employee.user.isActive) {
+      throw AppError.conflict('Reactivate the employee and login before resetting the password');
+    }
+
+    const temporaryPassword = generateTemporaryPassword();
+    const passwordHash = await hashPassword(temporaryPassword);
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: employee.userId },
+        data: { passwordHash, failedLogins: 0, lockedUntil: null },
+      }),
+      prisma.passwordHistory.create({ data: { userId: employee.userId, passwordHash } }),
+      prisma.session.updateMany({
+        where: { userId: employee.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      }),
+    ]);
+
+    const result = employeeLoginResult(employee.id, employee.userId, employee.user.email, temporaryPassword);
+    await recordAudit(prisma, {
+      actorUserId: req.actor!.userId, actorRole: 'SUPER_ADMIN', action: 'employee_login_password_reset',
+      entityType: 'employee', entityId: employee.id,
+      before: { userId: employee.userId },
+      after: { userId: employee.userId, email: employee.user.email, sessionsRevoked: true },
+      ipAddress: req.ip, requestId: req.id,
+    });
+    recordIdempotency(result, req.path, req.header('idempotency-key')!);
+    res.set('Cache-Control', 'no-store');
     return res.json({ success: true, data: result });
   }),
 );

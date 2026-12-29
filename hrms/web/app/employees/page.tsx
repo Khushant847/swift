@@ -34,6 +34,13 @@ interface EmployeeProfile extends Employee {
   panMasked: string | null;
   addressMasked: string | null;
   hasSensitive: Record<SensitiveField, boolean>;
+  login: {
+    userId: string;
+    email: string;
+    isActive: boolean;
+    mfaEnabled: boolean;
+    lastLoginAt: string | null;
+  } | null;
 }
 
 interface Department { id: string; name: string }
@@ -136,6 +143,7 @@ export default function EmployeesPage() {
   const { loading, user, grants } = useAuth();
   const router = useRouter();
   const canWrite = grants.some((g) => g.role === 'HR_ADMIN' || g.role === 'SUPER_ADMIN');
+  const isOwner = grants.some((g) => g.role === 'SUPER_ADMIN');
 
   const [rows, setRows] = useState<Employee[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
@@ -165,6 +173,14 @@ export default function EmployeesPage() {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadInputKey, setUploadInputKey] = useState(0);
   const [uploading, setUploading] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [credentialsCopied, setCredentialsCopied] = useState(false);
+  const [loginCredentials, setLoginCredentials] = useState<{
+    employeeName: string;
+    email: string;
+    userId: string;
+    temporaryPassword: string;
+  } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -199,6 +215,8 @@ export default function EmployeesPage() {
     setEditOpen(false);
     setEditForm(null);
     setDocsError(null);
+    setLoginCredentials(null);
+    setCredentialsCopied(false);
     setDetailLoading(true);
     try {
       const [p, h] = await Promise.all([
@@ -350,6 +368,88 @@ export default function EmployeesPage() {
       if (activeId === id) await openEmployee(id);
     } catch (err) {
       setError(toUiError(err, 'Deactivation failed'));
+    }
+  }
+
+  async function onCreateLogin() {
+    if (!profile || !isOwner) return;
+    if (!confirm(`Create an HRMS login for ${profile.fullName} (${profile.email})?`)) return;
+    setLoginBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await apiFetch<{ employeeId: string; userId: string; email: string; temporaryPassword: string }>(
+        `/employees/${profile.id}/login`,
+        {
+          method: 'POST',
+          headers: { 'Idempotency-Key': crypto.randomUUID() },
+          body: JSON.stringify({}),
+        },
+      );
+      setLoginCredentials({
+        employeeName: profile.fullName,
+        email: data.email,
+        userId: data.userId,
+        temporaryPassword: data.temporaryPassword,
+      });
+      setCredentialsCopied(false);
+      setNotice(`Login created for ${profile.fullName}. Share the temporary password securely; it is shown only once.`);
+      const refreshed = await apiFetch<EmployeeProfile>(`/employees/${profile.id}`);
+      setProfile(refreshed);
+    } catch (err) {
+      setError(toUiError(err, 'Login creation failed'));
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function onResetLoginPassword() {
+    if (!profile || !isOwner || !profile.login) return;
+    if (!confirm(`Reset the HRMS password for ${profile.fullName}? All active sessions will be signed out.`)) return;
+    setLoginBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await apiFetch<{ employeeId: string; userId: string; email: string; temporaryPassword: string }>(
+        `/employees/${profile.id}/login/reset-password`,
+        {
+          method: 'POST',
+          headers: { 'Idempotency-Key': crypto.randomUUID() },
+          body: JSON.stringify({}),
+        },
+      );
+      setLoginCredentials({
+        employeeName: profile.fullName,
+        email: data.email,
+        userId: data.userId,
+        temporaryPassword: data.temporaryPassword,
+      });
+      setCredentialsCopied(false);
+      setNotice(`Password reset for ${profile.fullName}. Previous sessions were revoked.`);
+      const refreshed = await apiFetch<EmployeeProfile>(`/employees/${profile.id}`);
+      setProfile(refreshed);
+    } catch (err) {
+      setError(toUiError(err, 'Password reset failed'));
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function onCopyLoginDetails() {
+    if (!loginCredentials) return;
+    const text = [
+      'Swift Workforce login',
+      `URL: ${window.location.origin}/workforce/login`,
+      `Email: ${loginCredentials.email}`,
+      `Temporary password: ${loginCredentials.temporaryPassword}`,
+      `Change password after signing in: ${window.location.origin}/workforce/security/mfa`,
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setCredentialsCopied(true);
+      setNotice('Login details copied to clipboard');
+    } catch {
+      setError({ message: 'Unable to copy automatically. Select and copy the password manually.', mfa: false });
     }
   }
 
@@ -541,9 +641,85 @@ export default function EmployeesPage() {
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {canWrite ? <button type="button" onClick={openEdit} className="btn-secondary !py-1.5 text-xs">Edit profile</button> : null}
-                  <button type="button" onClick={() => { setActiveId(null); setProfile(null); setDocuments([]); setRevealed(null); }} className="btn-secondary !py-1.5 text-xs">Close</button>
+                  <button type="button" onClick={() => { setActiveId(null); setProfile(null); setDocuments([]); setRevealed(null); setLoginCredentials(null); }} className="btn-secondary !py-1.5 text-xs">Close</button>
                 </div>
               </div>
+
+              {isOwner ? (
+                <div className="rounded-xl border border-navy/10 p-4">
+                  <h3 className="text-sm font-semibold text-navy">Employee login</h3>
+                  {profile.login ? (
+                    <div className="mt-2 space-y-2">
+                      <p className="text-xs text-navy/60">
+                        Linked HRMS account: <span className="font-semibold text-navy">{profile.login.email}</span>
+                        {' · '}{profile.login.isActive ? 'Active' : 'Inactive'}
+                        {' · '}MFA {profile.login.mfaEnabled ? 'enabled' : 'not enabled'}
+                      </p>
+                      <p className="text-xs text-navy/50">
+                        User ID: <code className="select-all font-mono">{profile.login.userId}</code>
+                        {profile.login.lastLoginAt
+                          ? ` · Last login ${new Date(profile.login.lastLoginAt).toLocaleString('en-IN')}`
+                          : ' · Never signed in'}
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        {profile.status !== 'OFFBOARDED' && profile.login.isActive ? (
+                          <button type="button" onClick={() => void onResetLoginPassword()} disabled={loginBusy} className="btn-secondary !py-1.5 text-xs">
+                            {loginBusy ? 'Working…' : 'Reset password'}
+                          </button>
+                        ) : null}
+                      </div>
+                      <p className="text-xs text-navy/50">
+                        Need HR or Manager access? After creating the login, grant the role to this User ID from{' '}
+                        <Link href="/admin" className="font-semibold underline">Admin</Link>.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="mt-2 space-y-2">
+                      <p className="text-xs text-navy/60">
+                        No HRMS login is linked to this employee yet. Create a login so they can sign in at{' '}
+                        <code>/workforce/login</code> and use employee self-service attendance.
+                      </p>
+                      {profile.status !== 'OFFBOARDED' ? (
+                        <button type="button" onClick={() => void onCreateLogin()} disabled={loginBusy} className="btn-primary !py-1.5 text-xs">
+                          {loginBusy ? 'Creating…' : 'Create login'}
+                        </button>
+                      ) : (
+                        <p className="text-xs text-navy/50">Offboarded employees cannot receive a new login.</p>
+                      )}
+                    </div>
+                  )}
+                  {loginCredentials ? (
+                    <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+                      <p className="font-semibold">One-time login details for {loginCredentials.employeeName}</p>
+                      <p className="mt-1">Share these securely now. The temporary password is shown only once and is not stored in readable form.</p>
+                      <dl className="mt-2 space-y-1">
+                        <div>
+                          <dt className="inline font-semibold">Login URL: </dt>
+                          <dd className="inline">/workforce/login</dd>
+                        </div>
+                        <div>
+                          <dt className="inline font-semibold">Email: </dt>
+                          <dd className="inline select-all font-mono">{loginCredentials.email}</dd>
+                        </div>
+                        <div>
+                          <dt className="inline font-semibold">Temporary password: </dt>
+                          <dd className="inline select-all font-mono">{loginCredentials.temporaryPassword}</dd>
+                        </div>
+                      </dl>
+                      <p className="mt-2">
+                        Ask the employee to change this password immediately after signing in at{' '}
+                        <Link href="/security/mfa" className="font-semibold underline">Security &amp; password</Link>.
+                      </p>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <button type="button" onClick={() => void onCopyLoginDetails()} className="btn-secondary !py-1 text-xs">
+                          {credentialsCopied ? 'Copied' : 'Copy login details'}
+                        </button>
+                        <button type="button" onClick={() => setLoginCredentials(null)} className="btn-secondary !py-1 text-xs">Dismiss</button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
                 <div><span className="block text-xs text-navy/50">Joining date</span>{profile.joiningDate.slice(0, 10)}</div>

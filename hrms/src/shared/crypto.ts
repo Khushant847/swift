@@ -68,3 +68,7 @@ export const sha256Hex = (value: string) => createHash('sha256').update(value).d
 /** Keyed hash for equality/dedupe checks on encrypted identifiers (Aadhaar/PAN). */
 export const hmacField = (value: string) => createHmac('sha256', fieldKey()).update(value).digest('hex');
 export const randomToken = (bytes = 32) => randomBytes(bytes).toString('base64url');
+/** Generates a one-time temporary password that satisfies the password policy. */
+export function generateTemporaryPassword(): string {
+  return `Sw-${randomToken(12)}-9aZ`;
+}

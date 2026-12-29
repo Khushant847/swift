@@ -212,6 +212,17 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       const stored = await prisma.employee.findUniqueOrThrow({ where: { id: employeeId } });
       assert(stored.emergencyContactEnc && !stored.emergencyContactEnc.includes('Secret Contact'));
 
+      // Email can be corrected like other optional profile fields and is recorded in history.
+      const updatedEmail = `emp-updated-${unique}@swift.test`;
+      const emailPatch = await owner.request('PATCH', `/api/v1/employees/${employeeId}`, {
+        email: updatedEmail.toUpperCase(),
+      }, { 'Idempotency-Key': `email-patch-${unique}` });
+      assert.equal(emailPatch.status, 200, JSON.stringify(emailPatch.json));
+      assert.equal(emailPatch.json.data.email, updatedEmail);
+      const emailHistory = await owner.request('GET', `/api/v1/employees/${employeeId}/history`);
+      assert(emailHistory.json.data.some((h: any) => h.field === 'email'
+        && h.oldValue === `emp-${unique}@swift.test` && h.newValue === updatedEmail));
+
       const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
       assert.equal(audit.status, 200);
       const logged = audit.json.data.filter((a: any) => a.requestId);
@@ -568,9 +579,24 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       assert.equal((await makeClient(base).request('POST', '/api/v1/auth/login', {
         email: loginEmail, password: tempPassword,
       })).status, 401);
+
+      // Editing employee email keeps the linked HRMS login email in sync and enforces uniqueness.
+      const conflictEmailPatch = await owner.request('PATCH', `/api/v1/employees/${loginEmpId}`, { email: ownerEmail },
+        { 'Idempotency-Key': `login-emp-email-conflict-${unique}` });
+      assert.equal(conflictEmailPatch.status, 409, JSON.stringify(conflictEmailPatch.json));
+      const updatedLoginEmail = `login-emp-updated-${unique}@swift.test`;
+      const emailPatch = await owner.request('PATCH', `/api/v1/employees/${loginEmpId}`, { email: updatedLoginEmail },
+        { 'Idempotency-Key': `login-emp-email-${unique}` });
+      assert.equal(emailPatch.status, 200, JSON.stringify(emailPatch.json));
+      assert.equal(emailPatch.json.data.email, updatedLoginEmail);
+      assert.equal(emailPatch.json.data.login.email, updatedLoginEmail);
+      assert.equal((await prisma.user.findUniqueOrThrow({ where: { id: loginUserId }, select: { email: true } })).email, updatedLoginEmail);
+      assert.equal((await makeClient(base).request('POST', '/api/v1/auth/login', {
+        email: loginEmail, password: resetPassword,
+      })).status, 401);
       const resetClient = makeClient(base);
       assert.equal((await resetClient.request('POST', '/api/v1/auth/login', {
-        email: loginEmail, password: resetPassword,
+        email: updatedLoginEmail, password: resetPassword,
       })).status, 200);
       assert.equal((await prisma.passwordHistory.count({ where: { userId: loginUserId } })), 2);
 
@@ -597,7 +623,7 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       const profile = await owner.request('GET', `/api/v1/employees/${loginEmpId}`);
       assert.equal(profile.status, 200);
       assert.equal(profile.json.data.login.userId, loginUserId);
-      assert.equal(profile.json.data.login.email, loginEmail);
+      assert.equal(profile.json.data.login.email, updatedLoginEmail);
       assert.equal(profile.json.data.login.isActive, true);
       assert.equal(JSON.stringify(profile.json.data).includes('passwordHash'), false);
 

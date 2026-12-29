@@ -93,6 +93,7 @@ interface OnboardForm {
 
 interface EditForm {
   fullName: string;
+  email: string;
   phone: string;
   departmentId: string;
   designationId: string;
@@ -114,6 +115,7 @@ const EMPTY_ONBOARD: OnboardForm = {
 function editFormFromProfile(profile: EmployeeProfile): EditForm {
   return {
     fullName: profile.fullName,
+    email: '',
     phone: profile.phone ?? '',
     departmentId: profile.departmentId,
     designationId: profile.designationId ?? '',
@@ -484,6 +486,9 @@ export default function EmployeesPage() {
     if (!profile || !editForm) return;
     const payload: Record<string, string | null> = {};
     if (editForm.fullName.trim() !== profile.fullName) payload.fullName = editForm.fullName.trim();
+    if (editForm.email.trim() && editForm.email.trim().toLowerCase() !== profile.email) {
+      payload.email = editForm.email.trim().toLowerCase();
+    }
     if (editForm.phone.trim() && editForm.phone.trim() !== (profile.phone ?? '')) payload.phone = editForm.phone.trim();
     if (editForm.departmentId !== profile.departmentId) payload.departmentId = editForm.departmentId;
     if (editForm.designationId !== (profile.designationId ?? '')) payload.designationId = editForm.designationId || null;
@@ -757,6 +762,9 @@ export default function EmployeesPage() {
                     <label className="text-xs text-navy/60">Full name
                       <input required minLength={2} className="input mt-1" value={editForm.fullName} onChange={(e) => setEditForm({ ...editForm, fullName: e.target.value })} />
                     </label>
+                    <label className="text-xs text-navy/60">New email (optional)
+                      <input type="email" className="input mt-1" autoComplete="off" placeholder={profile.email} value={editForm.email} onChange={(e) => setEditForm({ ...editForm, email: e.target.value })} />
+                    </label>
                     <label className="text-xs text-navy/60">Phone
                       <input className="input mt-1" value={editForm.phone} onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} />
                     </label>
@@ -796,7 +804,7 @@ export default function EmployeesPage() {
                       <textarea className="input mt-1" rows={2} autoComplete="off" value={editForm.address} onChange={(e) => setEditForm({ ...editForm, address: e.target.value })} />
                     </label>
                   </div>
-                  <p className="mt-2 text-xs text-navy/50">Sensitive fields are only updated when you enter a new value; existing values stay intact otherwise.</p>
+                  <p className="mt-2 text-xs text-navy/50">New email and sensitive fields are only updated when you enter a new value; existing values stay intact otherwise. If the employee has an HRMS login, its sign-in email updates too.</p>
                   <div className="mt-3 flex gap-2">
                     <button type="submit" disabled={busy} className="btn-primary !py-2">{busy ? 'Saving…' : 'Save changes'}</button>
                     <button type="button" onClick={() => { setEditOpen(false); setEditForm(null); }} className="btn-secondary !py-2">Cancel</button>

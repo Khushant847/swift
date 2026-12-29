@@ -364,6 +364,7 @@ employeesRouter.patch(
 
 const patchSchema = z.object({
   fullName: z.string().trim().min(2).max(160).optional(),
+  email: z.string().trim().email().max(200).optional(),
   phone: optionalPhone,
   departmentId: optionalId,
   designationId: nullableId,
@@ -392,7 +393,7 @@ employeesRouter.patch(
     const existing = await prisma.employee.findFirst({
       where: { id: req.params.id, deletedAt: null },
       select: {
-        id: true, fullName: true, phone: true, departmentId: true, designationId: true,
+        id: true, fullName: true, email: true, userId: true, phone: true, departmentId: true, designationId: true,
         reportingManagerId: true, shiftId: true, joiningDate: true, qualification: true,
         bloodGroup: true, emergencyContactEnc: true, fatherNameEnc: true,
         aadhaarEnc: true, panEnc: true, addressEnc: true,
@@ -409,12 +410,29 @@ employeesRouter.patch(
 
     const data: Prisma.EmployeeUncheckedUpdateInput = {};
     const changes: Array<{ field: string; oldValue: string | null; newValue: string | null }> = [];
+    const nextEmail = body.email?.trim().toLowerCase();
 
     for (const field of ['fullName', 'phone', 'departmentId', 'designationId', 'reportingManagerId', 'shiftId', 'qualification', 'bloodGroup'] as const) {
       if (body[field] !== undefined && body[field] !== existing[field]) {
         (data as Record<string, unknown>)[field] = body[field];
         changes.push({ field, oldValue: existing[field], newValue: body[field] ?? null });
       }
+    }
+    if (nextEmail && nextEmail !== existing.email) {
+      const duplicateEmployee = await prisma.employee.findFirst({
+        where: { email: nextEmail, id: { not: existing.id } },
+        select: { id: true },
+      });
+      if (duplicateEmployee) throw AppError.conflict('Email is already used by another employee.');
+      if (existing.userId) {
+        const duplicateUser = await prisma.user.findFirst({
+          where: { email: nextEmail, id: { not: existing.userId } },
+          select: { id: true },
+        });
+        if (duplicateUser) throw AppError.conflict('Email is already used by another HRMS login account.');
+      }
+      data.email = nextEmail;
+      changes.push({ field: 'email', oldValue: existing.email, newValue: nextEmail });
     }
     if (body.joiningDate !== undefined) {
       const oldDate = existing.joiningDate.toISOString().slice(0, 10);
@@ -477,6 +495,9 @@ employeesRouter.patch(
     if (!changes.length) throw AppError.badRequest('No changes detected');
 
     const result = await prisma.$transaction(async (tx) => {
+      if (nextEmail && nextEmail !== existing.email && existing.userId) {
+        await tx.user.update({ where: { id: existing.userId }, data: { email: nextEmail } });
+      }
       const updated = await tx.employee.update({
         where: { id: existing.id },
         data,

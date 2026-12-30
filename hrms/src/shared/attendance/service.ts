@@ -895,7 +895,7 @@ export async function getEmployeeAttendanceDashboard(actor: Actor, rawMonth?: st
     prisma.shift.findMany({
       where: { isActive: true },
       orderBy: [{ effectiveFrom: 'desc' }, { name: 'asc' }],
-      select: { id: true, startTime: true, endTime: true, graceMinutes: true, breakMinutes: true, weeklyOffDays: true, effectiveFrom: true, isActive: true },
+      select: { id: true, name: true, startTime: true, endTime: true, graceMinutes: true, breakMinutes: true, weeklyOffDays: true, effectiveFrom: true, isActive: true },
     }),
     prisma.holiday.findMany({
       where: { date: { gte: windowFrom, lte: todayStart } },
@@ -940,6 +940,21 @@ export async function getEmployeeAttendanceDashboard(actor: Actor, rawMonth?: st
   for (const group of requestCounts) requestStatusCounts[group.status] = group._count._all;
   const presentDays = (byStatus.PRESENT ?? 0) + (byStatus.LATE ?? 0) + (byStatus.EARLY_DEPARTURE ?? 0);
   const approachingWindow = windows.openWindows.find((w) => w.approaching) ?? null;
+  const todayShift = pickShiftForDate(shifts, employee.shiftId, todayKey);
+  const serializeShiftRule = (shift: (typeof shifts)[number]) => ({
+    id: shift.id,
+    name: shift.name,
+    startTime: shift.startTime,
+    endTime: shift.endTime,
+    graceMinutes: shift.graceMinutes,
+    breakMinutes: shift.breakMinutes,
+    weeklyOffDays: shift.weeklyOffDays,
+    effectiveFrom: shift.effectiveFrom.toISOString(),
+  });
+  // Only expose shift rules that can apply to this employee (their assigned shift when set).
+  const shiftRules = shifts
+    .filter((shift) => (employee.shiftId ? shift.id === employee.shiftId : true))
+    .map(serializeShiftRule);
 
   return {
     serverTime: now.toISOString(),
@@ -952,7 +967,9 @@ export async function getEmployeeAttendanceDashboard(actor: Actor, rawMonth?: st
       status: employee.status,
       department: employee.department,
     },
-    shiftConfigured: Boolean(pickShiftForDate(shifts, employee.shiftId, todayKey)),
+    shiftConfigured: Boolean(todayShift),
+    todayShift: todayShift ? serializeShiftRule(todayShift) : null,
+    shiftRules,
     today: todayDay ? sanitizeDay({ ...todayDay, workDate: todayStart }) : null,
     summary: {
       byStatus,

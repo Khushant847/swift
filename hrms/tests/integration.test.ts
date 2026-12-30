@@ -135,8 +135,13 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
         const r = await owner.request('POST', '/api/v1/auth/login', { email: ownerEmail, password: 'WrongPassword#123' });
         assert.equal(r.status, 401, `attempt ${i + 1}`);
       }
+      // Clear the per-IP rate-limit counter so the request reaches the account lock check
+      // (the DB lock must block the correct password independently of the IP limiter).
+      const preLockKeys = await redis.keys('login:*');
+      if (preLockKeys.length) await redis.del(...preLockKeys);
       const locked = await owner.request('POST', '/api/v1/auth/login', { email: ownerEmail, password: ownerPassword });
       assert.equal(locked.status, 429);
+      assert.match(locked.json.error, /Try again in \d+ minute/);
       const row = await prisma.user.findUniqueOrThrow({ where: { email: ownerEmail } });
       assert(row.lockedUntil && row.lockedUntil > new Date());
       await prisma.user.update({ where: { id: row.id }, data: { lockedUntil: null, failedLogins: 0 } });
@@ -480,6 +485,30 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
         email: `att-emp-c-${unique}@swift.test`, password: `AttEmpC#${unique}#2026!Secure`,
       })).status, 200);
 
+      // Inactive account gets a clear reason only after the correct password is supplied.
+      const preInactiveKeys = await redis.keys('login:*');
+      if (preInactiveKeys.length) await redis.del(...preInactiveKeys);
+      const inactiveEmail = `att-inactive-${unique}@swift.test`;
+      const inactivePassword = `AttInactive#${unique}#2026!Secure`;
+      const inactiveUser = await prisma.user.create({
+        data: {
+          email: inactiveEmail, fullName: 'Inactive Login Check',
+          passwordHash: await hashPassword(inactivePassword), isActive: false,
+        },
+      });
+      createdUserIds.push(inactiveUser.id);
+      const inactiveLogin = await makeClient(base).request('POST', '/api/v1/auth/login', {
+        email: inactiveEmail, password: inactivePassword,
+      });
+      assert.equal(inactiveLogin.status, 403);
+      assert.equal(inactiveLogin.json.code, 'ACCOUNT_INACTIVE');
+      assert.match(inactiveLogin.json.error, /inactive/i);
+      const inactiveWrong = await makeClient(base).request('POST', '/api/v1/auth/login', {
+        email: inactiveEmail, password: 'WrongPassword#123',
+      });
+      assert.equal(inactiveWrong.status, 401);
+      assert.match(inactiveWrong.json.error, /Invalid email or password/);
+
       // Clear login counters so later phase logins do not trip the shared-IP limiter.
       const loginKeys = await redis.keys('login:*');
       if (loginKeys.length) await redis.del(...loginKeys);
@@ -641,6 +670,13 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       const dashboard = dash.json.data;
       assert.equal(dashboard.todayKey, attendanceToday);
       assert.equal(dashboard.shiftConfigured, true);
+      assert.equal(dashboard.todayShift?.startTime, '09:00');
+      assert.equal(dashboard.todayShift?.endTime, '18:00');
+      assert.equal(dashboard.todayShift?.graceMinutes, 15);
+      assert.equal(dashboard.todayShift?.breakMinutes, 60);
+      assert.deepEqual(dashboard.todayShift?.weeklyOffDays, [0]);
+      assert(Array.isArray(dashboard.shiftRules));
+      assert(dashboard.shiftRules.some((r: any) => r.startTime === '09:00' && r.endTime === '18:00' && r.name));
       assert.equal(dashboard.today, null);
       assert.deepEqual(dashboard.calendarDays, []);
       const expectedDeadline = new Date(

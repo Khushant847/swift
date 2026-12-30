@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { AppError } from '../src/shared/errors.js';
 import type { Actor } from '../src/shared/rbac.js';
 import { assertSafeNotificationText, notificationEventSchema } from '../src/shared/notifications.js';
-import { REPORT_SIGNED_URL_SECONDS, buildReportKey, reportStorage, setReportStorageAdapter } from '../src/shared/reportStorage.js';
-import { assertReportAccess, csvCell, csvDocument, exportRequestSchema, reportKindsForActor, snapshotForActor } from '../src/shared/reports.js';
+import { REPORT_SIGNED_URL_SECONDS, buildReportKey, reportStorage, selectReportStorageProvider, setReportStorageAdapter } from '../src/shared/reportStorage.js';
+import { REPORT_DISPLAY_NAMES, REPORT_KINDS, assertReportAccess, csvCell, csvDocument, exportRequestSchema, reportKindsForActor, snapshotForActor } from '../src/shared/reports.js';
 
 const actor = (role: Actor['grants'][number]['role'], employeeId: string | null = null, scopeDepartmentId: string | null = null): Actor => ({
   userId: `u-${role}`,
@@ -74,4 +74,21 @@ test('Phase 8: report keys are sanitized, signed URL cap is 300s, production blo
   setReportStorageAdapter(original);
   assert.equal(reportStorage(), original);
   setReportStorageAdapter(null);
+});
+
+test('Reports: storage provider selection matches document storage (private Vercel Blob preferred, S3 fallback)', () => {
+  // Production has Blob configured and no S3 credentials: default must pick Vercel Blob, not fail.
+  assert.equal(selectReportStorageProvider('', true, false), 'vercel_blob');
+  assert.equal(selectReportStorageProvider('', false, true), 's3');
+  assert.equal(selectReportStorageProvider('', true, true), 'vercel_blob');
+  assert.equal(selectReportStorageProvider('', false, false), null);
+  // Explicit preference is honoured only when that provider is configured.
+  assert.equal(selectReportStorageProvider('s3', true, false), null);
+  assert.equal(selectReportStorageProvider('s3', true, true), 's3');
+  assert.equal(selectReportStorageProvider('vercel_blob', false, true), null);
+  assert.equal(selectReportStorageProvider('vercel_blob', true, true), 'vercel_blob');
+  // Every selectable report kind has a friendly display label for notifications/UI.
+  for (const kind of REPORT_KINDS) {
+    assert(REPORT_DISPLAY_NAMES[kind] && REPORT_DISPLAY_NAMES[kind] !== kind, `missing display label for ${kind}`);
+  }
 });

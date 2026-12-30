@@ -63,9 +63,24 @@ authRouter.post('/login', loginLimiter, validateBody(loginSchema), asyncHandler(
     await prisma.loginAttempt.create({
       data: { identifier, ipAddress: req.ip || null, outcome: 'locked', reason: 'account_locked' },
     });
-    throw AppError.tooMany('Account temporarily locked due to repeated failed logins');
+    const minutesLeft = Math.max(1, Math.ceil((user.lockedUntil.getTime() - now.getTime()) / 60000));
+    throw AppError.tooMany(
+      `Account temporarily locked after 5 failed sign-in attempts. Try again in ${minutesLeft} minute${minutesLeft === 1 ? '' : 's'}, or ask the Owner/HR Admin to reset your password.`,
+    );
   }
-  if (!user || !valid || !user.isActive) {
+  // Only reveal inactive status after the correct password is supplied (avoids account enumeration).
+  if (user && valid && !user.isActive) {
+    inc('hrms_login_failed_total');
+    await prisma.loginAttempt.create({
+      data: { identifier, ipAddress: req.ip || null, outcome: 'failed', reason: 'inactive' },
+    });
+    throw new AppError(
+      403,
+      'ACCOUNT_INACTIVE',
+      'Your account is inactive. Ask the Owner or HR Admin to reactivate your login.',
+    );
+  }
+  if (!user || !valid) {
     inc('hrms_login_failed_total');
     const failedCount = (user?.failedLogins ?? 0) + 1;
     const lock = user && user.isActive && !user.lockedUntil && failedCount >= 5;
@@ -82,10 +97,12 @@ authRouter.post('/login', loginLimiter, validateBody(loginSchema), asyncHandler(
         identifier,
         ipAddress: req.ip || null,
         outcome: lock ? 'locked' : 'failed',
-        reason: !user ? 'unknown_user' : !valid ? 'bad_password' : 'inactive',
+        reason: !user ? 'unknown_user' : 'bad_password',
       },
     });
-    throw AppError.unauthorized('Invalid email or password');
+    throw AppError.unauthorized(
+      'Invalid email or password. Re-check the email spelling and Caps Lock, or use the eye button to verify your password. After 5 failed attempts, sign-in is locked for 15 minutes.',
+    );
   }
 
   if (user.mfaEnabled) {
@@ -98,18 +115,18 @@ authRouter.post('/login', loginLimiter, validateBody(loginSchema), asyncHandler(
 authRouter.post('/mfa/verify', mfaLimiter, validateBody(mfaVerifySchema), asyncHandler(async (req, res) => {
   const { challengeId, code } = req.body as z.infer<typeof mfaVerifySchema>;
   const challenge = await consumeMfaChallenge(challengeId);
-  if (challenge.purpose !== 'login') throw AppError.unauthorized('Invalid verification challenge');
+  if (challenge.purpose !== 'login') throw AppError.unauthorized('Verification session expired or invalid. Please sign in again.');
   const prisma = getPrisma();
   const user = await prisma.user.findUnique({ where: { id: challenge.userId } });
   if (!user || !user.isActive || !user.mfaEnabled || !user.mfaSecretEnc) {
-    throw AppError.unauthorized('Account unavailable');
+    throw AppError.unauthorized('Account is unavailable or MFA is not set up. Please sign in again or contact the Owner/HR Admin.');
   }
   if (!verifyTotp(decryptField(user.mfaSecretEnc), code)) {
     inc('hrms_mfa_failed_total');
     await prisma.loginAttempt.create({
       data: { identifier: hashIdentifier(user.email), ipAddress: req.ip || null, outcome: 'mfa_failed' },
     });
-    throw AppError.unauthorized('Invalid verification code');
+    throw AppError.unauthorized('Invalid verification code. Open your authenticator app and enter the latest 6-digit code (codes change every 30 seconds).');
   }
   return completeLogin(user, req, res);
 }));
@@ -221,7 +238,12 @@ authRouter.post('/password/reset-request', resetLimiter, validateBody(resetReque
     });
   }
   // Always identical response to prevent account enumeration.
-  return res.json({ success: true, data: { message: 'If the account exists, a reset link has been sent.' } });
+  return res.json({
+    success: true,
+    data: {
+      message: 'If the account exists and email delivery is configured, a reset link has been sent. If no email arrives, ask the Owner/HR Admin to reset your password from Employees.',
+    },
+  });
 }));
 
 authRouter.post('/password/reset', resetLimiter, validateBody(resetSchema), asyncHandler(async (req, res) => {

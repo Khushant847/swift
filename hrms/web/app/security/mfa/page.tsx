@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useAuth } from '@/lib/auth';
 import { apiFetch, HrmsApiError } from '@/lib/api';
 import { Shell } from '@/components/Shell';
+import { PasswordInput } from '@/components/PasswordInput';
 
 interface SetupResponse {
   secret: string;
@@ -111,6 +112,14 @@ export default function MfaPage() {
     return <main className="flex min-h-screen items-center justify-center"><p role="status" className="text-sm text-navy/60">Loading…</p></main>;
   }
 
+  const passwordChecks = [
+    { label: 'At least 12 characters', ok: newPassword.length >= 12 },
+    { label: 'One uppercase letter (A-Z)', ok: /[A-Z]/.test(newPassword) },
+    { label: 'One lowercase letter (a-z)', ok: /[a-z]/.test(newPassword) },
+    { label: 'One number (0-9)', ok: /\d/.test(newPassword) },
+  ];
+  const passwordReady = passwordChecks.every((check) => check.ok);
+
   return (
     <Shell title="Security & MFA">
       {error ? <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div> : null}
@@ -120,9 +129,13 @@ export default function MfaPage() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-navy">Authenticator app (TOTP)</h2>
-            <p className="mt-1 text-xs text-navy/60">
-              Status: <strong>{user.mfaEnabled ? 'Enabled' : 'Not enabled'}</strong>
-              {privileged ? ' · Mandatory for Owner and HR Admin accounts' : ''}
+            <p className="mt-1 text-xs leading-relaxed text-navy/70">
+              Status: <strong className="text-navy">{user.mfaEnabled ? 'Enabled' : 'Not enabled'}</strong>
+              {privileged ? ' - Mandatory for Owner and HR Admin accounts' : ''}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-navy/60">
+              MFA adds a second step after your password: a 6-digit code from an authenticator app such as Google Authenticator, Authy or 1Password.
+              Setup: click Generate new secret, add the secret to your app, then enter the current 6-digit code to confirm.
             </p>
           </div>
           {!user.mfaEnabled ? (
@@ -145,8 +158,11 @@ export default function MfaPage() {
 
         {user.mfaEnabled ? (
           <form onSubmit={disableMfa} className="mt-4 flex flex-wrap items-end gap-2 rounded-xl border border-amber-200 bg-amber-50/60 p-4">
-            <div>
+            <div className="w-full">
               <label htmlFor="disable-code" className="mb-1 block text-xs font-semibold text-navy">Disable MFA (requires current authenticator code)</label>
+              <p className="mb-2 text-[11px] leading-relaxed text-amber-900">
+                Warning: disabling MFA blocks privileged actions (for Owner/HR Admin) until you set up MFA again. Only disable if you are switching phones.
+              </p>
               <input id="disable-code" inputMode="numeric" pattern="\d{6}" maxLength={6} required className="input !w-40" placeholder="000000" value={disableCode} onChange={(e) => setDisableCode(e.target.value.replace(/\D/g, ''))} />
             </div>
             <button type="submit" disabled={busy || disableCode.length !== 6} className="btn-secondary !py-1.5 text-xs">Disable MFA</button>
@@ -156,11 +172,47 @@ export default function MfaPage() {
 
       <section className="card p-5">
         <h2 className="text-sm font-semibold text-navy">Change password</h2>
-        <p className="mt-1 text-xs text-navy/60">Minimum 12 characters; last 5 passwords cannot be reused. Changing your password signs out all sessions.</p>
+        <div className="mt-1 rounded-lg border border-navy/10 bg-ice/50 px-3 py-2 text-xs leading-relaxed text-navy/70">
+          <p><strong className="text-navy">Password rules:</strong> minimum 12 characters with at least one uppercase letter, one lowercase letter and one number.
+            Do not use common words like password123. Your new password must differ from your last 5 passwords.</p>
+          <p className="mt-1">Use the <strong>eye button</strong> in each box to check what you typed. After a successful change, all sessions are signed out and you must sign in again with the new password.</p>
+        </div>
         <form onSubmit={changePassword} className="mt-4 grid gap-3 sm:grid-cols-2">
-          <input aria-label="Current password" type="password" autoComplete="current-password" required className="input" placeholder="Current password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
-          <input aria-label="New password" type="password" autoComplete="new-password" required minLength={12} className="input" placeholder="New password (12+ chars)" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-          <button type="submit" disabled={busy} className="btn-primary sm:col-span-2">{busy ? 'Updating…' : 'Update password'}</button>
+          <div>
+            <label htmlFor="current-password" className="mb-1 block text-xs font-semibold text-navy">Current password</label>
+            <PasswordInput
+              id="current-password"
+              aria-label="Current password"
+              autoComplete="current-password"
+              required
+              placeholder="Current password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+            />
+          </div>
+          <div>
+            <label htmlFor="new-password" className="mb-1 block text-xs font-semibold text-navy">New password</label>
+            <PasswordInput
+              id="new-password"
+              aria-label="New password"
+              autoComplete="new-password"
+              required
+              minLength={12}
+              placeholder="New password (12+ chars)"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+            />
+            <ul className="mt-2 grid grid-cols-2 gap-1 text-[11px]">
+              {passwordChecks.map((check) => (
+                <li key={check.label} className={check.ok ? 'text-emerald-700' : 'text-navy/60'}>
+                  {check.ok ? '✓' : '○'} {check.label}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <button type="submit" disabled={busy || !passwordReady || currentPassword.length === 0} className="btn-primary sm:col-span-2">
+            {busy ? 'Updating…' : 'Update password'}
+          </button>
         </form>
       </section>
     </Shell>

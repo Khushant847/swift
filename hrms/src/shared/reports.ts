@@ -34,6 +34,20 @@ export const REPORT_CATALOG = {
 export type ReportKind = keyof typeof REPORT_CATALOG;
 export const REPORT_KINDS = Object.keys(REPORT_CATALOG) as [ReportKind, ...ReportKind[]];
 
+export const REPORT_DISPLAY_NAMES: Record<ReportKind, string> = {
+  'own-attendance': 'My attendance',
+  'own-tasks': 'My tasks',
+  'own-leave': 'My leave',
+  'team-attendance': 'Team attendance',
+  'team-tasks': 'Team tasks',
+  'team-leave': 'Team leave',
+  'employee-directory': 'Employee directory',
+  'attendance': 'All attendance',
+  'tasks': 'All tasks',
+  'leave': 'All leave',
+  'payroll': 'Payroll',
+};
+
 export const exportRequestSchema = z.object({
   kind: z.enum(REPORT_KINDS),
   format: z.literal('CSV'),
@@ -250,7 +264,9 @@ export interface AuditMeta {
 export async function requestReportExport(actor: Actor, input: ExportRequest, meta: AuditMeta) {
   assertReportAccess(actor, input.kind);
   if (!reportStorage().isConfigured()) {
-    throw AppError.serviceUnavailable('Private report storage is not configured');
+    throw AppError.serviceUnavailable(
+      'Private report storage is not configured. Add Vercel Blob storage or S3 credentials to the HRMS environment.',
+    );
   }
   const row = await getPrisma().reportExport.create({
     data: {
@@ -305,11 +321,12 @@ export async function generateReportExport(exportId: string): Promise<{ id: stri
       after: { kind: row.kind, fileBytes: bytes },
     });
     // Generic preview only — never include report contents or salary data.
+    const reportLabel = REPORT_DISPLAY_NAMES[row.kind as ReportKind] ?? 'Report';
     await enqueueNotification({
       eventId: `report-ready:${row.id}`,
       userId: row.requestedBy,
       title: 'Report ready',
-      body: `Your ${row.kind} CSV export is ready to download.`,
+      body: `Your ${reportLabel} CSV export is ready to download in Reports.`,
       kind: 'REPORT_READY',
     });
     return { id: row.id, status: 'READY' };

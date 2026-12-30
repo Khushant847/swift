@@ -65,12 +65,25 @@ interface AttendanceRequestRow {
   attachment?: { id: string; originalName: string | null; mimeType: string; sizeBytes: number; uploadedAt: string } | null;
 }
 
+interface ShiftRule {
+  id: string;
+  name: string;
+  startTime: string;
+  endTime: string;
+  graceMinutes: number;
+  breakMinutes: number;
+  weeklyOffDays: number[];
+  effectiveFrom: string;
+}
+
 interface EmployeeDashboard {
   serverTime: string;
   todayKey: string;
   month: string;
   employee: { id: string; employeeCode: string; fullName: string; status: string; department: { id: string; name: string } | null };
   shiftConfigured: boolean;
+  todayShift: ShiftRule | null;
+  shiftRules: ShiftRule[];
   today: DayRecord | null;
   summary: {
     byStatus: Record<string, number>;
@@ -212,6 +225,26 @@ function formatIstDateTime(iso: string | null): string {
   }).format(new Date(iso));
 }
 
+function formatIstClock(ms: number): string {
+  return `${new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  }).format(new Date(ms))} IST`;
+}
+
+function istTodayKey(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+}
+
+/** Pick the latest active shift rule effective on or before the attendance date (IST). */
+function pickShiftRule(rules: ShiftRule[], dateKey: string): ShiftRule | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return null;
+  const applicable = rules
+    .filter((rule) => rule.effectiveFrom.slice(0, 10) <= dateKey)
+    .sort((a, b) => b.effectiveFrom.localeCompare(a.effectiveFrom));
+  return applicable[0] ?? null;
+}
+
 function formatMinutes(minutes: number): string {
   const h = Math.floor(minutes / 60);
   const m = Math.round(minutes % 60);
@@ -262,6 +295,7 @@ export default function AttendancePage() {
   const [form, setForm] = useState({
     requestType: 'COMPLETE_ATTENDANCE', attendanceDate: '', checkInTime: '09:00', checkOutTime: '18:00', reason: '',
   });
+  const [timesEdited, setTimesEdited] = useState(false);
   const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
 
   const [listData, setListData] = useState<RequestListResponse | null>(null);
@@ -291,13 +325,52 @@ export default function AttendancePage() {
   }, [loading, user, router]);
 
   useEffect(() => {
-    if (!month) setMonth(new Date().toISOString().slice(0, 7));
+    if (!month) setMonth(istTodayKey().slice(0, 7));
   }, [month]);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
+
+  // Keep attendance data fresh without manual reload; also refresh when the tab becomes visible again.
+  useEffect(() => {
+    if (loading || !user) return;
+    const refresh = () => setReloadKey((k) => k + 1);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') refresh();
+    }, 30000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loading, user]);
+
+  // Auto-fill attendance date and shift timings. Manual time edits are preserved until date changes.
+  useEffect(() => {
+    if (!selfData) return;
+    const rules = selfData.shiftRules ?? [];
+    setForm((f) => {
+      if (!f.attendanceDate) {
+        const rule = pickShiftRule(rules, selfData.todayKey);
+        return {
+          ...f,
+          attendanceDate: selfData.todayKey,
+          checkInTime: rule?.startTime ?? f.checkInTime,
+          checkOutTime: rule?.endTime ?? f.checkOutTime,
+        };
+      }
+      if (timesEdited) return f;
+      const rule = pickShiftRule(rules, f.attendanceDate);
+      if (!rule) return f;
+      if (f.checkInTime === rule.startTime && f.checkOutTime === rule.endTime) return f;
+      return { ...f, checkInTime: rule.startTime, checkOutTime: rule.endTime };
+    });
+  }, [selfData, timesEdited]);
 
   const bump = useCallback(() => setReloadKey((k) => k + 1), []);
 
@@ -311,7 +384,6 @@ export default function AttendancePage() {
           if (!active) return;
           setSelfData(data);
           setServerOffset(new Date(data.serverTime).getTime() - Date.now());
-          setForm((f) => (f.attendanceDate ? f : { ...f, attendanceDate: data.todayKey }));
         } else {
           setSelfData(null);
         }
@@ -361,6 +433,18 @@ export default function AttendancePage() {
       selfData.openWindows.some((w) => new Date(w.deadlineUtc).getTime() - serverNowMs > 0 && new Date(w.deadlineUtc).getTime() - serverNowMs <= 12 * 3600_000)
     ),
   );
+
+  function selectAttendanceDate(dateKey: string) {
+    setTimesEdited(false);
+    setForm((f) => {
+      const rule = selfData ? pickShiftRule(selfData.shiftRules ?? [], dateKey) : null;
+      return {
+        ...f,
+        attendanceDate: dateKey,
+        ...(rule ? { checkInTime: rule.startTime, checkOutTime: rule.endTime } : {}),
+      };
+    });
+  }
 
   async function submitRequest(e: FormEvent) {
     e.preventDefault();
@@ -501,7 +585,7 @@ export default function AttendancePage() {
       ...shiftForm,
       graceMinutes: Number(shiftForm.graceMinutes),
       breakMinutes: Number(shiftForm.breakMinutes),
-      effectiveFrom: shiftForm.effectiveFrom || new Date().toISOString().slice(0, 10),
+      effectiveFrom: shiftForm.effectiveFrom || istTodayKey(),
     }, 'Shift saved');
   }
 
@@ -528,7 +612,11 @@ export default function AttendancePage() {
     return <main className="flex min-h-screen items-center justify-center"><p role="status" className="text-sm text-navy/60">Loading…</p></main>;
   }
 
-  const todayKeyForInput = selfData?.todayKey ?? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+  const todayKeyForInput = selfData?.todayKey ?? istTodayKey();
+  const selectedShiftRule = selfData && form.attendanceDate
+    ? pickShiftRule(selfData.shiftRules ?? [], form.attendanceDate)
+    : null;
+  const todayShiftRule = selfData?.todayShift ?? (selfData ? pickShiftRule(selfData.shiftRules ?? [], selfData.todayKey) : null);
   const calendarMap = new Map((selfData?.calendarDays ?? []).map((d) => [d.attendanceDate, d]));
   const requestByDate = new Map<string, string>();
   for (const req of selfData?.monthRequests ?? []) {
@@ -589,11 +677,20 @@ export default function AttendancePage() {
           </div>
         </div>
 
-        {!selfData.shiftConfigured ? (
-          <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
-            No active shift is configured for you. Attendance submission is disabled until HR configures an applicable shift.
+        {!selfData.shiftConfigured || !todayShiftRule ? (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-900">
+            <strong>Attendance submission is disabled because no active shift applies to you today.</strong>{' '}
+            Ask Owner/HR to open Attendance &gt; Shift policy, create an active shift with an effective date on or before today
+            (or assign the correct shift to your employee profile). Until a shift exists, times cannot be auto-filled and requests are blocked.
           </div>
-        ) : null}
+        ) : (
+          <div className="rounded-lg border border-navy/10 bg-white px-4 py-2.5 text-xs leading-relaxed text-navy/70">
+            <strong className="text-navy">Your shift today:</strong> {todayShiftRule.name} - {todayShiftRule.startTime} to {todayShiftRule.endTime} IST
+            {' '}(grace {todayShiftRule.graceMinutes} min, break {todayShiftRule.breakMinutes} min
+            {todayShiftRule.weeklyOffDays.length ? `, weekly off: ${todayShiftRule.weeklyOffDays.map((d) => WEEKDAYS[d]).join(', ')}` : ''}).
+            Your attendance form fills these timings automatically.
+          </div>
+        )}
 
         <section className="card p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -627,6 +724,10 @@ export default function AttendancePage() {
           {selfData.openWindows.length ? (
             <div className="mt-5">
               <h3 className="text-xs font-semibold uppercase tracking-wide text-navy/60">Open submission windows</h3>
+              <p className="mt-1 text-xs leading-relaxed text-navy/60">
+                These dates can still be submitted. Each deadline is your shift start time + 48 hours (IST).
+                Click <strong>Use date</strong> to fill the form with that date and its shift timings.
+              </p>
               <ul className="mt-2 space-y-2">
                 {selfData.openWindows.map((w) => {
                   const remainingMs = new Date(w.deadlineUtc).getTime() - serverNowMs;
@@ -634,12 +735,12 @@ export default function AttendancePage() {
                   return (
                     <li key={w.attendanceDate} className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${approaching ? 'border-amber-300 bg-amber-50' : 'border-navy/10 bg-ice/60'}`}>
                       <span>
-                        <strong>{w.attendanceDate}</strong> · deadline {formatIstDateTime(w.deadlineUtc)} IST ·{' '}
+                        <strong>{w.attendanceDate}</strong> - deadline {formatIstDateTime(w.deadlineUtc)} IST -{' '}
                         <span className={remainingMs <= 0 ? 'font-semibold text-red-700' : approaching ? 'font-semibold text-amber-800' : 'font-semibold text-navy'}>
                           {formatRemaining(w.deadlineUtc, serverNowMs)} left
                         </span>
                       </span>
-                      <button type="button" className="btn-secondary !px-2.5 !py-1 text-xs" onClick={() => setForm((f) => ({ ...f, attendanceDate: w.attendanceDate }))}>
+                      <button type="button" className="btn-secondary !px-2.5 !py-1 text-xs" onClick={() => selectAttendanceDate(w.attendanceDate)}>
                         Use date
                       </button>
                     </li>
@@ -684,28 +785,98 @@ export default function AttendancePage() {
 
         <section className="card p-5">
           <h2 className="text-sm font-semibold text-navy">Submit attendance request</h2>
-          <p className="mt-1 text-xs text-navy/60">
-            Official attendance changes only after HR/Owner approval. Submission closes 48 hours after the applicable shift start (IST).
-            Attach evidence if you have it (PDF, JPG, PNG or DOCX, max 10 MB).
-          </p>
+          <div className="mt-2 rounded-lg border border-navy/10 bg-ice/50 px-3 py-2 text-xs leading-relaxed text-navy/70">
+            <p><strong className="text-navy">How to fill this form:</strong></p>
+            <ul className="mt-1 list-disc space-y-1 pl-4">
+              <li><strong>Date and times are auto-filled</strong> from your shift. Changing the date updates check-in and check-out to that date&apos;s shift timings.</li>
+              <li>Change check-in/check-out only if your actual arrival or departure time was different (for example, you forgot to punch).</li>
+              <li>Requests are <strong>not official until HR/Owner approves</strong> them. HR can approve adjusted timings (partial approval); requested vs approved times are always shown in &quot;My attendance requests&quot;.</li>
+              <li>The submission window closes <strong>48 hours after your shift start time</strong> on that date (IST). After that, ask HR to correct your attendance.</li>
+              <li><strong>Reason is mandatory</strong> (minimum 5 characters). Attachment is optional - add proof such as a gate register photo or manager message (PDF, JPG, PNG or DOCX, max 10 MB).</li>
+            </ul>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-navy/10 bg-white px-3 py-2 text-xs leading-relaxed text-navy/70">
+            <span>
+              {selectedShiftRule ? (
+                <>
+                  <strong className="text-navy">Applicable shift for {form.attendanceDate || 'selected date'}:</strong> {selectedShiftRule.name} -{' '}
+                  {selectedShiftRule.startTime} to {selectedShiftRule.endTime} IST (grace {selectedShiftRule.graceMinutes} min, break {selectedShiftRule.breakMinutes} min
+                  {selectedShiftRule.weeklyOffDays.length ? `, weekly off: ${selectedShiftRule.weeklyOffDays.map((d) => WEEKDAYS[d]).join(', ')}` : ''})
+                  {timesEdited ? ' - times edited manually.' : ' - times auto-filled from this shift.'}
+                </>
+              ) : (
+                <span className="text-amber-900">
+                  No active shift rule applies to the selected date. Choose a date on or after the shift effective date, or ask Owner/HR to configure a shift.
+                </span>
+              )}
+            </span>
+            {selectedShiftRule && (form.checkInTime !== selectedShiftRule.startTime || form.checkOutTime !== selectedShiftRule.endTime) ? (
+              <button
+                type="button"
+                className="btn-secondary !px-2.5 !py-1 text-xs"
+                onClick={() => {
+                  setTimesEdited(false);
+                  setForm((f) => ({ ...f, checkInTime: selectedShiftRule.startTime, checkOutTime: selectedShiftRule.endTime }));
+                }}
+              >
+                Use shift times
+              </button>
+            ) : null}
+          </div>
+
           <form onSubmit={submitRequest} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <label className="text-xs font-semibold text-navy/70">
               Request type
               <select aria-label="Request type" className="input mt-1" value={form.requestType} onChange={(e) => setForm({ ...form, requestType: e.target.value })}>
                 {REQUEST_TYPES.map((t) => <option key={t} value={t}>{REQUEST_TYPE_LABEL[t]}</option>)}
               </select>
+              <span className="mt-1 block text-[11px] font-normal leading-relaxed text-navy/60">
+                Choose Complete Attendance for a full day, Missed Check-in/Check-out for one missing punch, or Correction to fix wrong times.
+              </span>
             </label>
             <label className="text-xs font-semibold text-navy/70">
               Attendance date
-              <input aria-label="Attendance date" type="date" required max={todayKeyForInput} className="input mt-1" value={form.attendanceDate} onChange={(e) => setForm({ ...form, attendanceDate: e.target.value })} />
+              <input
+                aria-label="Attendance date"
+                type="date"
+                required
+                max={todayKeyForInput}
+                className="input mt-1"
+                value={form.attendanceDate}
+                onChange={(e) => selectAttendanceDate(e.target.value)}
+              />
+              <span className="mt-1 block text-[11px] font-normal leading-relaxed text-navy/60">
+                Times below update automatically when you change this date.
+              </span>
             </label>
             <label className="text-xs font-semibold text-navy/70">
-              Check-in (IST)
-              <input aria-label="Check-in time" type="time" required className="input mt-1" value={form.checkInTime} onChange={(e) => setForm({ ...form, checkInTime: e.target.value })} />
+              Check-in time (IST)
+              <input
+                aria-label="Check-in time"
+                type="time"
+                required
+                className="input mt-1"
+                value={form.checkInTime}
+                onChange={(e) => { setTimesEdited(true); setForm({ ...form, checkInTime: e.target.value }); }}
+              />
+              <span className="mt-1 block text-[11px] font-normal leading-relaxed text-navy/60">
+                Auto-filled from shift. Edit only if your actual check-in was different.
+              </span>
             </label>
             <label className="text-xs font-semibold text-navy/70">
-              Check-out (IST)
-              <input aria-label="Check-out time" type="time" required className="input mt-1" value={form.checkOutTime} onChange={(e) => setForm({ ...form, checkOutTime: e.target.value })} />
+              Check-out time (IST)
+              <input
+                aria-label="Check-out time"
+                type="time"
+                required
+                className="input mt-1"
+                value={form.checkOutTime}
+                onChange={(e) => { setTimesEdited(true); setForm({ ...form, checkOutTime: e.target.value }); }}
+              />
+              <span className="mt-1 block text-[11px] font-normal leading-relaxed text-navy/60">
+                Auto-filled from shift. If check-out is earlier than check-in, it is treated as next day.
+              </span>
             </label>
             <label className="text-xs font-semibold text-navy/70 sm:col-span-2">
               Evidence attachment (optional)
@@ -716,22 +887,39 @@ export default function AttendancePage() {
                 className="input mt-1"
                 onChange={(e) => setAttachmentFile(e.target.files?.[0] ?? null)}
               />
+              <span className="mt-1 block text-[11px] font-normal leading-relaxed text-navy/60">
+                Optional proof for HR/Owner review. Accepted: PDF, JPG, PNG, DOCX up to 10 MB.
+              </span>
             </label>
             <label className="text-xs font-semibold text-navy/70 sm:col-span-2 lg:col-span-3">
               Reason (mandatory)
-              <textarea aria-label="Reason" required minLength={5} maxLength={500} rows={3} className="input mt-1" placeholder="Explain why this attendance request is needed" value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} />
+              <textarea aria-label="Reason" required minLength={5} maxLength={500} rows={3} className="input mt-1" placeholder="Explain why this attendance request is needed (for example: forgot to punch out after evening shift)" value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} />
+              <span className="mt-1 block text-[11px] font-normal leading-relaxed text-navy/60">
+                Minimum 5 characters, maximum 500. Write clearly so HR can verify quickly and avoid rejection.
+              </span>
             </label>
             <div className="sm:col-span-2 lg:col-span-3">
-              <button type="submit" disabled={busy || !selfData.shiftConfigured} className="btn-primary">
+              <button
+                type="submit"
+                disabled={busy || !selectedShiftRule}
+                title={!selectedShiftRule ? 'No active shift applies to the selected date' : undefined}
+                className="btn-primary"
+              >
                 {busy ? 'Submitting…' : 'Submit request'}
               </button>
+              {!selectedShiftRule ? (
+                <p className="mt-2 text-xs text-amber-900">Submission is disabled for this date because no active shift applies to it.</p>
+              ) : null}
             </div>
           </form>
         </section>
 
         <section className="card p-5">
           <h2 className="text-sm font-semibold text-navy">My attendance requests</h2>
-          <p className="mt-1 text-xs text-navy/60">Pending, approved and rejected requests with rejection reasons.</p>
+          <p className="mt-1 text-xs leading-relaxed text-navy/60">
+            Pending requests wait for HR/Owner review. Approved requests show the final approved timings (which may differ from requested timings for partial approval).
+            Rejected requests show the rejection reason. Official attendance changes only after approval.
+          </p>
           {selfData.recentRequests.length ? (
             <div className="mt-3 max-h-[420px] space-y-2 overflow-y-auto pr-1">
               {selfData.recentRequests.map((r) => (
@@ -826,7 +1014,19 @@ export default function AttendancePage() {
 
         <section className="card p-5">
           <h2 className="text-sm font-semibold text-navy">Attendance approval queue</h2>
-          <p className="mt-1 text-xs text-navy/60">HR and Owner can approve or reject independently; first decision wins and is immutable. Self-approval is blocked.</p>
+          <div className="mt-1 rounded-lg border border-navy/10 bg-ice/50 px-3 py-2 text-xs leading-relaxed text-navy/70">
+            <p>
+              HR and Owner can approve or reject independently - the first decision wins and cannot be changed afterwards. Self-approval is blocked.
+            </p>
+            <p className="mt-1">
+              Click <strong>Review</strong> to open a request. Compare requested times with evidence or the gate register. If the employee actually
+              arrived or left at a different time, edit the approved timings before approving (partial approval) - official attendance uses only
+              approved timings, while original requested times stay recorded.
+            </p>
+            <p className="mt-1">
+              If that month&apos;s payroll is already finalized (beyond Draft), only Owner can approve with a payroll override reason. Locked payroll is not silently recalculated.
+            </p>
+          </div>
           <form onSubmit={applyFilters} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <input aria-label="Employee name or ID" className="input" placeholder="Employee name or code" value={filterForm.employee} onChange={(e) => setFilterForm({ ...filterForm, employee: e.target.value })} />
             <select aria-label="Department filter" className="input" value={filterForm.departmentId} onChange={(e) => setFilterForm({ ...filterForm, departmentId: e.target.value })}>
@@ -1079,10 +1279,17 @@ export default function AttendancePage() {
         <div className="grid gap-6 lg:grid-cols-2">
           <section className="card p-5">
             <h2 className="text-sm font-semibold text-navy">Shift policy (IST)</h2>
-            <p className="mt-1 text-xs text-navy/60">
-              Priority: Holiday &gt; Weekly Off &gt; Half-day (&lt;50% scheduled) &gt; Late &gt; Early Departure &gt; Present.
-              A shift is required before employees can submit attendance.
-            </p>
+            <div className="mt-1 rounded-lg border border-navy/10 bg-ice/50 px-3 py-2 text-xs leading-relaxed text-navy/70">
+              <p>
+                <strong className="text-navy">How shift rules work:</strong> create an active shift with an effective date. If the employee has no
+                specific shift assigned, the latest active shift effective on that date is used automatically. If no active shift applies to a date,
+                employees cannot submit attendance for that date and times are not auto-filled.
+              </p>
+              <p className="mt-1">
+                Status priority: Holiday &gt; Weekly Off &gt; Half-day (&lt;50% scheduled) &gt; Late &gt; Early Departure &gt; Present.
+                Weekly off days and holidays do not create submission windows. Submission deadline is shift start + 48 hours.
+              </p>
+            </div>
             <form onSubmit={onShiftSubmit} className="mt-3 grid gap-2 sm:grid-cols-2">
               <input aria-label="Shift name" required className="input" placeholder="Shift name" value={shiftForm.name} onChange={(e) => setShiftForm({ ...shiftForm, name: e.target.value })} />
               <input aria-label="Effective from" type="date" required className="input" value={shiftForm.effectiveFrom} onChange={(e) => setShiftForm({ ...shiftForm, effectiveFrom: e.target.value })} />
@@ -1136,6 +1343,9 @@ export default function AttendancePage() {
 
           <section className="card p-5">
             <h2 className="text-sm font-semibold text-navy">Holidays</h2>
+            <p className="mt-1 text-xs leading-relaxed text-navy/60">
+              Holidays are organisation-wide dates. On a holiday, attendance status becomes Holiday, the weekly off is overridden, and no submission window is created.
+            </p>
             <form onSubmit={onHolidaySubmit} className="mt-3 grid gap-2 sm:grid-cols-2">
               <input aria-label="Holiday name" required className="input" placeholder="Holiday name" value={holidayForm.name} onChange={(e) => setHolidayForm({ ...holidayForm, name: e.target.value })} />
               <input aria-label="Holiday date" type="date" required className="input" value={holidayForm.date} onChange={(e) => setHolidayForm({ ...holidayForm, date: e.target.value })} />
@@ -1163,6 +1373,11 @@ export default function AttendancePage() {
 
   return (
     <Shell title="Attendance">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-navy/10 bg-white px-3 py-2 text-xs text-navy/70">
+        <span><strong className="text-navy">Current date and time (IST):</strong> {formatIstClock(serverNowMs)}</span>
+        <span>Date and shift times auto-fill in IST. Attendance data refreshes automatically every 30 seconds.</span>
+      </div>
+
       {error ? <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div> : null}
       {notice ? <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{notice}</div> : null}
 
@@ -1174,11 +1389,18 @@ export default function AttendancePage() {
           {selfData ? renderSelfService() : <p className="text-sm text-navy/60" role="status">Loading your attendance…</p>}
         </div>
       ) : !isHr ? (
-        <div className="card p-5 text-sm text-navy/70">
-          No employee profile is linked to this account. Ask HR/Owner to link your HRMS user to an employee record to submit attendance requests.
+        <div className="card p-5 text-sm leading-relaxed text-navy/70">
+          <p className="font-semibold text-navy">No employee profile is linked to this login.</p>
+          <p className="mt-1 text-xs text-navy/70">
+            Attendance submission needs an employee record linked to your HRMS user. Ask Owner/HR to open Employees, select your employee profile,
+            and create or link the login for your work email. After linking, refresh this page.
+          </p>
         </div>
       ) : (
-        <p className="text-xs text-navy/50">Your HR/Owner account is not linked to an employee profile, so personal attendance submission is unavailable.</p>
+        <p className="text-xs leading-relaxed text-navy/60">
+          Your HR/Owner account is not linked to an employee profile, so personal attendance submission is unavailable.
+          You can still review and approve employee requests in the approval queue above.
+        </p>
       )}
     </Shell>
   );

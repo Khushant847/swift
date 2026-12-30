@@ -29,3 +29,12 @@ body {
 .card {
   @apply rounded-2xl border border-navy/10 bg-white shadow-sm;
 }
+
+/* Improve readability of helper/note text that previously used very light navy opacity. */
+.text-navy\/50 {
+  color: rgb(11 45 77 / 0.68);
+}
+
+.text-navy\/60 {
+  color: rgb(11 45 77 / 0.78);
+}

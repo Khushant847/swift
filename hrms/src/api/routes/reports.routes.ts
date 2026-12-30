@@ -7,7 +7,7 @@ import { validateBody } from '../middleware/validate.js';
 import { requireIdempotency, checkIdempotency, recordIdempotency } from '../middleware/idempotency.js';
 import { exportLimiter } from '../../shared/rateLimit.js';
 import {
-  exportRequestSchema, getReportDownload, reportKindsForActor, requestReportExport,
+  exportRequestSchema, getReportDownload, previewReport, reportKindSchema, reportKindsForActor, requestReportExport,
 } from '../../shared/reports.js';
 
 export const reportsRouter = Router();
@@ -22,6 +22,13 @@ const meta = (req: import('express').Request) => ({
 
 reportsRouter.get('/kinds', asyncHandler(async (req, res) => {
   return res.json({ success: true, data: reportKindsForActor(req.actor!) });
+}));
+
+reportsRouter.get('/preview/:kind', requireMfaForPrivileged, asyncHandler(async (req, res) => {
+  const parsed = reportKindSchema.safeParse(req.params.kind);
+  if (!parsed.success) throw AppError.notFound('Report not found');
+  const data = await previewReport(req.actor!, parsed.data, meta(req));
+  return res.json({ success: true, data });
 }));
 
 reportsRouter.get('/exports', asyncHandler(async (req, res) => {

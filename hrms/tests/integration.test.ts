@@ -1720,7 +1720,7 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       getReport: async (key) => reportFiles.get(key) ?? null,
     });
 
-    await t.test('Phase 8: role-scoped CSV exports, worker generation, own-only expiring download and audit', async () => {
+    await t.test('Phase 8: role-scoped exports in all formats, preview, worker generation, own-only expiring download and audit', async () => {
       assert(managerClient && empClient && phase7RunId && employeeId && outsideEmployeeId);
       const ownCode = `SW-${unique}`;
       const outsideCode = `SWO-${unique}`;
@@ -1739,10 +1739,35 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       const denied = await empClient.request('POST', '/api/v1/reports/exports',
         { kind: 'payroll', format: 'CSV' }, { 'Idempotency-Key': `emp-payroll-${unique}` });
       assert.equal(denied.status, 403);
+      const badFormat = await owner.request('POST', '/api/v1/reports/exports',
+        { kind: 'attendance', format: 'XML' }, { 'Idempotency-Key': `bad-format-${unique}` });
+      assert.equal(badFormat.status, 400);
 
-      async function requestAndGenerate(client: Client, kind: string, key: string): Promise<string> {
+      // Live preview is role-scoped and audit logged (no report content in audit).
+      assert.equal((await empClient.request('GET', '/api/v1/reports/preview/payroll')).status, 403);
+      assert.equal((await managerClient.request('GET', '/api/v1/reports/preview/payroll')).status, 403);
+      assert.equal((await owner.request('GET', '/api/v1/reports/preview/not-a-report')).status, 404);
+      const ownerPreview = await owner.request('GET', '/api/v1/reports/preview/payroll');
+      assert.equal(ownerPreview.status, 200, JSON.stringify(ownerPreview.json));
+      assert.equal(ownerPreview.json.data.label, 'Payroll');
+      assert(ownerPreview.json.data.columns.includes('Net Pay'));
+      assert(ownerPreview.json.data.rows.some((r: any[]) => r.includes(ownCode)));
+      assert(ownerPreview.json.data.rows.some((r: any[]) => r.includes(outsideCode)));
+      assert(ownerPreview.json.data.rows.some((r: any[]) => typeof r[ownerPreview.json.data.columns.indexOf('Net Pay')] === 'string'));
+      const mgrPreview = await managerClient.request('GET', '/api/v1/reports/preview/team-attendance');
+      assert.equal(mgrPreview.status, 200);
+      const mgrPreviewText = JSON.stringify(mgrPreview.json.data.rows);
+      assert(mgrPreviewText.includes(ownCode));
+      assert(!mgrPreviewText.includes(outsideCode));
+      assert.equal(mgrPreviewText.includes('Net Pay'), false);
+      const empPreview = await empClient.request('GET', '/api/v1/reports/preview/own-attendance');
+      assert.equal(empPreview.status, 200);
+      assert(JSON.stringify(empPreview.json.data.rows).includes(ownCode));
+      assert(!JSON.stringify(empPreview.json.data.rows).includes(outsideCode));
+
+      async function requestAndGenerate(client: Client, kind: string, key: string, format = 'CSV'): Promise<string> {
         const res = await client.request('POST', '/api/v1/reports/exports',
-          { kind, format: 'CSV' }, { 'Idempotency-Key': key });
+          { kind, format }, { 'Idempotency-Key': key });
         assert.equal(res.status, 202, JSON.stringify(res.json));
         const id = res.json.data.id as string;
         assert.equal((await generateReportExport(id)).status, 'READY');
@@ -1750,6 +1775,7 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
         assert.equal((await generateReportExport(id)).status, 'READY');
         const status = await client.request('GET', `/api/v1/reports/exports/${id}`);
         assert.equal(status.json.data.status, 'READY');
+        assert.equal(status.json.data.format, format);
         assert(status.json.data.fileBytes > 0);
         return id;
       }
@@ -1773,6 +1799,53 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       assert(payrollCsv.includes('Net Pay'));
       assert(payrollCsv.includes(ownCode) && payrollCsv.includes(outsideCode));
 
+      // Every supported format is generated from the same role-scoped data with correct file type.
+      const formatChecks: Array<{ format: string; ext: string; check: (buf: Buffer) => void }> = [
+        {
+          format: 'XLSX', ext: 'xlsx',
+          check: (buf) => {
+            assert.equal(buf.subarray(0, 2).toString('latin1'), 'PK');
+            const text = buf.toString('latin1');
+            assert(text.includes('xl/worksheets/sheet1.xml'));
+            assert(text.includes(ownCode));
+          },
+        },
+        {
+          format: 'PDF', ext: 'pdf',
+          check: (buf) => {
+            const text = buf.toString('latin1');
+            assert(text.startsWith('%PDF-1.4'));
+            assert(text.trimEnd().endsWith('%%EOF'));
+            assert(text.includes('Helvetica'));
+          },
+        },
+        {
+          format: 'JSON', ext: 'json',
+          check: (buf) => {
+            const parsed = JSON.parse(buf.toString('utf8'));
+            assert.equal(parsed.report, 'attendance');
+            assert(Array.isArray(parsed.columns));
+            assert(Array.isArray(parsed.rows));
+            assert.equal(typeof parsed.rows[0], 'object');
+          },
+        },
+        {
+          format: 'HTML', ext: 'html',
+          check: (buf) => {
+            const text = buf.toString('utf8');
+            assert(text.startsWith('<!doctype html>'));
+            assert(text.includes('<table>'));
+            assert(text.includes('Worked Minutes'));
+          },
+        },
+      ];
+      for (const item of formatChecks) {
+        const exportId = await requestAndGenerate(owner, 'attendance', `owner-${item.format}-${unique}`, item.format);
+        const stored = await getPrisma().reportExport.findUniqueOrThrow({ where: { id: exportId } });
+        assert(stored.s3Key && stored.s3Key.endsWith(`.${item.ext}`), `wrong key for ${item.format}: ${stored.s3Key}`);
+        item.check(reportFiles.get(stored.s3Key)!);
+      }
+
       // Own-only download with ≤300s signed URL and expiry enforcement.
       assert.equal((await managerClient.request('GET', `/api/v1/reports/exports/${empId}/download`)).status, 404);
       assert.equal((await empClient.request('GET', `/api/v1/reports/exports/${mgrId}`)).status, 404);
@@ -1789,7 +1862,7 @@ test('Phase 4 integration against real Postgres + Redis', { skip: !RUN }, async 
       assert.equal(expired.status, 410);
 
       const audit = await owner.request('GET', '/api/v1/admin/audit-logs?limit=100');
-      for (const action of ['report_export_requested', 'report_export_generated', 'report_downloaded']) {
+      for (const action of ['report_previewed', 'report_export_requested', 'report_export_generated', 'report_downloaded']) {
         assert(audit.json.data.some((a: any) => a.action === action), `missing audit action ${action}`);
       }
       assert(!JSON.stringify(audit.json.data).includes('35575.4'), 'audit must not leak salary amounts');

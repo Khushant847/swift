@@ -68,17 +68,33 @@ test('Login and reset pages explain failure reasons, lockout, MFA and email-deli
   assert.match(auth, /email delivery is configured/);
 });
 
-test('Reports UI shows friendly labels, expected columns, helpful statuses and polls queued exports', () => {
+test('Reports UI shows live preview, all formats, expected columns, helpful statuses and polls queued exports', () => {
   const reports = read('web/app/reports/page.tsx');
   assert.ok(reports.includes('REPORT_META'));
   assert.ok(reports.includes("label: 'My attendance'"));
   assert.ok(reports.includes("label: 'Payroll'"));
-  assert.ok(reports.includes('Expected CSV columns (in order)'));
+  assert.ok(reports.includes('Columns included (in order)'));
   assert.ok(reports.includes('How reports work'));
-  assert.ok(reports.includes('Download CSV'));
+  assert.ok(reports.includes('2. Live preview'));
+  assert.ok(reports.includes('function PreviewTable'));
+  assert.ok(reports.includes('PreviewTable preview={preview}'));
+  assert.ok(reports.includes('/reports/preview/'));
+  assert.ok(reports.includes('Generate all 5 formats'));
+  for (const format of ['XLSX', 'PDF', 'CSV', 'HTML', 'JSON']) {
+    assert.ok(reports.includes(`id: '${format}'`), `missing format option ${format}`);
+  }
+  assert.ok(reports.includes('Download {formatLabel(row.format)}'));
   assert.match(reports, /row\.status === 'QUEUED' \|\| row\.status === 'PROCESSING'/);
   assert.match(reports, /setInterval\([\s\S]*?void load\(true\)/);
   assert.match(reports, /Generated files expire automatically 24 hours/);
+
+  const route = read('src/api/routes/reports.routes.ts');
+  assert.ok(route.includes("'/preview/:kind'"));
+  assert.ok(route.includes('previewReport'));
+  const service = read('src/shared/reports.ts');
+  assert.ok(service.includes('export async function buildReportData'));
+  assert.ok(service.includes('serializeReport(format, table'));
+  assert.ok(service.includes('action: \'report_previewed\''));
 });
 
 test('Attendance dashboard exposes shift timings and UI auto-fills date/time with IST defaults', () => {

@@ -9,6 +9,18 @@ import { enqueueIdempotent } from './queues.js';
 import { recordAudit } from './audit.js';
 import { buildReportKey, REPORT_SIGNED_URL_SECONDS, reportStorage } from './reportStorage.js';
 import { enqueueNotification } from './notifications.js';
+import {
+  REPORT_FORMATS,
+  REPORT_FORMAT_META,
+  csvCell,
+  csvDocument,
+  serializeReport,
+  type ReportCell,
+  type ReportFormat,
+  type ReportTable,
+} from './reportFormats.js';
+
+export { csvCell, csvDocument } from './reportFormats.js';
 
 export const REPORT_EXPORT_TTL_MS = 24 * 3600 * 1000; // generated files expire after 24h
 const MAX_ROWS = 500; // bounded for up to 100 employees
@@ -33,6 +45,8 @@ export const REPORT_CATALOG = {
 
 export type ReportKind = keyof typeof REPORT_CATALOG;
 export const REPORT_KINDS = Object.keys(REPORT_CATALOG) as [ReportKind, ...ReportKind[]];
+export const reportKindSchema = z.enum(REPORT_KINDS);
+export const reportFormatSchema = z.enum(REPORT_FORMATS);
 
 export const REPORT_DISPLAY_NAMES: Record<ReportKind, string> = {
   'own-attendance': 'My attendance',
@@ -48,9 +62,12 @@ export const REPORT_DISPLAY_NAMES: Record<ReportKind, string> = {
   'payroll': 'Payroll',
 };
 
+export { REPORT_FORMATS, REPORT_FORMAT_META };
+export type { ReportFormat };
+
 export const exportRequestSchema = z.object({
-  kind: z.enum(REPORT_KINDS),
-  format: z.literal('CSV'),
+  kind: reportKindSchema,
+  format: reportFormatSchema,
 }).strict();
 
 export type ExportRequest = z.infer<typeof exportRequestSchema>;
@@ -63,20 +80,6 @@ export function assertReportAccess(actor: Actor, kind: ReportKind): void {
   if (!hasRole(actor, [...REPORT_CATALOG[kind].roles])) {
     throw AppError.forbidden('Not authorized for this report type');
   }
-}
-
-/** Escape CSV cells and neutralize spreadsheet formula injection (=, +, -, @, tab, CR). */
-export function csvCell(value: unknown): string {
-  if (value === null || value === undefined) return '""';
-  let text = value instanceof Date ? value.toISOString()
-    : typeof value === 'object' ? JSON.stringify(value)
-      : String(value);
-  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-  return `"${text.replace(/"/g, '""')}"`;
-}
-
-export function csvDocument(columns: string[], rows: unknown[][]): string {
-  return [columns.map(csvCell).join(','), ...rows.map((r) => r.map(csvCell).join(','))].join('\r\n') + '\r\n';
 }
 
 interface ExportScope {
@@ -128,8 +131,11 @@ function employeeWhere(actor: Actor, spec: ExportScope): Prisma.EmployeeWhereInp
   return employeeScopeWhere(actor) as Prisma.EmployeeWhereInput;
 }
 
-/** Build a role-scoped CSV from read-only views; never writes to other modules' tables. */
-export async function buildReportCsv(actor: Actor, kind: ReportKind): Promise<string> {
+/**
+ * Build role-scoped report rows from read-only views; never writes to other modules' tables.
+ * The same table feeds on-screen preview and every export format.
+ */
+export async function buildReportData(actor: Actor, kind: ReportKind): Promise<ReportTable> {
   assertReportAccess(actor, kind);
   const spec: ExportScope = { kind, scope: REPORT_CATALOG[kind].scope };
   const prisma = getPrisma();
@@ -145,10 +151,10 @@ export async function buildReportCsv(actor: Actor, kind: ReportKind): Promise<st
       orderBy: { employeeCode: 'asc' },
       take: MAX_ROWS,
     });
-    return csvDocument(
-      ['Employee Code', 'Full Name', 'Status', 'Joining Date', 'Department'],
-      rows.map((r) => [r.employeeCode, r.fullName, r.status, r.joiningDate, r.department.name]),
-    );
+    return {
+      columns: ['Employee Code', 'Full Name', 'Status', 'Joining Date', 'Department'],
+      rows: rows.map((r) => [r.employeeCode, r.fullName, r.status, r.joiningDate, r.department.name]),
+    };
   }
 
   if (kind === 'own-attendance' || kind === 'team-attendance' || kind === 'attendance') {
@@ -161,13 +167,13 @@ export async function buildReportCsv(actor: Actor, kind: ReportKind): Promise<st
       orderBy: [{ workDate: 'desc' }, { employeeId: 'asc' }],
       take: MAX_ROWS,
     });
-    return csvDocument(
-      ['Employee Code', 'Full Name', 'Work Date', 'Status', 'Worked Minutes', 'Overtime Minutes', 'Corrected'],
-      rows.map((r) => [
+    return {
+      columns: ['Employee Code', 'Full Name', 'Work Date', 'Status', 'Worked Minutes', 'Overtime Minutes', 'Corrected'],
+      rows: rows.map((r) => [
         r.employee.employeeCode, r.employee.fullName, r.workDate, r.status,
         r.workedMinutes, r.overtimeMinutes, r.isCorrected,
       ]),
-    );
+    };
   }
 
   if (kind === 'own-tasks' || kind === 'team-tasks' || kind === 'tasks') {
@@ -200,16 +206,16 @@ export async function buildReportCsv(actor: Actor, kind: ReportKind): Promise<st
       })
       : [];
     const byId = new Map(assignees.map((e) => [e.id, e]));
-    return csvDocument(
-      ['Title', 'Status', 'Priority', 'Due At', 'Completed At', 'Assigned Code', 'Assigned Name'],
-      rows.map((r) => {
+    return {
+      columns: ['Title', 'Status', 'Priority', 'Due At', 'Completed At', 'Assigned Code', 'Assigned Name'],
+      rows: rows.map((r) => {
         const assignee = r.assignedToEmployeeId ? byId.get(r.assignedToEmployeeId) : undefined;
         return [
           r.title, r.status, r.priority, r.dueAt, r.completedAt,
           assignee?.employeeCode ?? '', assignee?.fullName ?? '',
         ];
       }),
-    );
+    };
   }
 
   if (kind === 'own-leave' || kind === 'team-leave' || kind === 'leave') {
@@ -223,13 +229,13 @@ export async function buildReportCsv(actor: Actor, kind: ReportKind): Promise<st
       orderBy: { fromDate: 'desc' },
       take: MAX_ROWS,
     });
-    return csvDocument(
-      ['Employee Code', 'Full Name', 'Leave Type', 'From Date', 'To Date', 'Days', 'Status', 'Reason'],
-      rows.map((r) => [
+    return {
+      columns: ['Employee Code', 'Full Name', 'Leave Type', 'From Date', 'To Date', 'Days', 'Status', 'Reason'],
+      rows: rows.map((r) => [
         r.employee.employeeCode, r.employee.fullName, r.leaveType.name,
         r.fromDate, r.toDate, r.days.toFixed(1), r.status, r.reason,
       ]),
-    );
+    };
   }
 
   // Payroll is HR/Owner only (assertReportAccess above); salary amounts never reach other roles.
@@ -243,15 +249,21 @@ export async function buildReportCsv(actor: Actor, kind: ReportKind): Promise<st
     orderBy: [{ payrollRun: { periodMonth: 'desc' } }, { employeeId: 'asc' }],
     take: MAX_ROWS,
   });
-  return csvDocument(
-    ['Period', 'Employee Code', 'Full Name', 'Basic', 'HRA', 'Allowances', 'Incentives', 'Overtime', 'LOP', 'Statutory', 'Advances', 'Deductions', 'Net Pay'],
-    rows.map((r) => [
+  return {
+    columns: ['Period', 'Employee Code', 'Full Name', 'Basic', 'HRA', 'Allowances', 'Incentives', 'Overtime', 'LOP', 'Statutory', 'Advances', 'Deductions', 'Net Pay'],
+    rows: rows.map((r) => [
       r.payrollRun.periodMonth, r.employee.employeeCode, r.employee.fullName,
       r.basic.toFixed(2), r.hra.toFixed(2), r.allowances.toFixed(2), r.incentives.toFixed(2),
       r.overtime.toFixed(2), r.unpaidLeave.toFixed(2), r.statutory.toFixed(2),
       r.advances.toFixed(2), r.deductions.toFixed(2), r.netPay.toFixed(2),
     ]),
-  );
+  };
+}
+
+/** Build a role-scoped CSV from read-only views (kept for callers/tests that need raw CSV). */
+export async function buildReportCsv(actor: Actor, kind: ReportKind): Promise<string> {
+  const table = await buildReportData(actor, kind);
+  return csvDocument(table.columns, table.rows);
 }
 
 export interface AuditMeta {
@@ -300,10 +312,20 @@ export async function generateReportExport(exportId: string): Promise<{ id: stri
 
   try {
     const actor = actorFromSnapshot(row.requestedBy, row.paramsJson);
-    assertReportAccess(actor, row.kind as ReportKind);
-    const csv = await buildReportCsv(actor, row.kind as ReportKind);
-    const key = buildReportKey(row.id, row.kind);
-    const { bytes } = await reportStorage().putReport(key, Buffer.from(csv, 'utf8'), 'text/csv; charset=utf-8');
+    const kind = row.kind as ReportKind;
+    assertReportAccess(actor, kind);
+    const formatParsed = reportFormatSchema.safeParse(row.format);
+    if (!formatParsed.success) throw AppError.badRequest('Unsupported report format');
+    const format = formatParsed.data;
+    const generatedAt = new Date();
+    const table = await buildReportData(actor, kind);
+    const rendered = serializeReport(format, table, {
+      kind,
+      title: REPORT_DISPLAY_NAMES[kind] ?? 'Report',
+      generatedAt,
+    });
+    const key = buildReportKey(row.id, row.kind, format);
+    const { bytes } = await reportStorage().putReport(key, rendered.content, rendered.contentType);
     const completedAt = new Date();
     await prisma.reportExport.update({
       where: { id: row.id },
@@ -318,15 +340,16 @@ export async function generateReportExport(exportId: string): Promise<{ id: stri
       action: 'report_export_generated',
       entityType: 'ReportExport',
       entityId: row.id,
-      after: { kind: row.kind, fileBytes: bytes },
+      after: { kind: row.kind, format, fileBytes: bytes },
     });
-    // Generic preview only — never include report contents or salary data.
-    const reportLabel = REPORT_DISPLAY_NAMES[row.kind as ReportKind] ?? 'Report';
+    // Generic preview only - never include report contents or salary data.
+    const reportLabel = REPORT_DISPLAY_NAMES[kind] ?? 'Report';
+    const formatLabel = REPORT_FORMAT_META[format].label.replace(/ \(.+\)$/, '');
     await enqueueNotification({
       eventId: `report-ready:${row.id}`,
       userId: row.requestedBy,
       title: 'Report ready',
-      body: `Your ${reportLabel} CSV export is ready to download in Reports.`,
+      body: `Your ${reportLabel} ${formatLabel} export is ready to download in Reports.`,
       kind: 'REPORT_READY',
     });
     return { id: row.id, status: 'READY' };
@@ -365,4 +388,24 @@ export async function getReportDownload(row: {
     after: { kind: row.kind, expiresInSeconds: signed.expiresInSeconds },
   });
   return signed;
+}
+
+export async function previewReport(actor: Actor, kind: ReportKind, meta: AuditMeta) {
+  const table = await buildReportData(actor, kind);
+  await recordAudit(getPrisma(), {
+    ...meta,
+    action: 'report_previewed',
+    entityType: 'Report',
+    entityId: kind,
+    after: { kind, rowCount: table.rows.length },
+  });
+  return {
+    kind,
+    label: REPORT_DISPLAY_NAMES[kind],
+    columns: table.columns,
+    rows: table.rows as ReportCell[][],
+    rowCount: table.rows.length,
+    generatedAt: new Date().toISOString(),
+    maxRows: MAX_ROWS,
+  };
 }

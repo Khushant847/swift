@@ -1,6 +1,7 @@
 import { issueSignedToken, presignUrl, put } from '@vercel/blob';
 import { env, isProd } from './config.js';
 import { AppError } from './errors.js';
+import { REPORT_FORMAT_META, type ReportFormat } from './reportFormats.js';
 import { MAX_SIGNED_URL_SECONDS, isS3Configured, presignPrivateDownload, putPrivateObject } from './s3.js';
 
 export interface ReportStorageAdapter {
@@ -109,9 +110,11 @@ export function reportStorage(): ReportStorageAdapter {
   return adapter;
 }
 
-export function buildReportKey(exportId: string, kind: string): string {
+export function buildReportKey(exportId: string, kind: string, format: ReportFormat = 'CSV'): string {
   const safeId = exportId.replace(/[^A-Za-z0-9_-]/g, '');
   const safeKind = kind.replace(/[^a-z0-9-]/gi, '').toLowerCase();
   if (!safeId || !safeKind) throw AppError.badRequest('Invalid report key');
-  return `reports/${safeId}/${safeKind}.csv`;
+  const extension = REPORT_FORMAT_META[format]?.extension;
+  if (!extension) throw AppError.badRequest('Invalid report format');
+  return `reports/${safeId}/${safeKind}.${extension}`;
 }
